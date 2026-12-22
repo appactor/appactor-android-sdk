@@ -1,0 +1,51 @@
+package com.appactor.plugin.requests
+
+import com.appactor.android.models.AppActorCustomerInfo
+import com.appactor.plugin.encoding.CustomerInfoSurrogate
+import com.appactor.plugin.infrastructure.PluginCoder
+import com.appactor.plugin.infrastructure.PluginError
+import com.appactor.plugin.infrastructure.PluginRequestRouter
+import com.appactor.plugin.infrastructure.PluginResult
+import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+
+class PluginWebRedemptionTests {
+
+    @Before
+    fun setUp() {
+        PluginRequestRouter.registerDefaults()
+    }
+
+    @Test
+    fun `customer surrogate encodes duplicate_subscription_stores and management_url`() {
+        val info = AppActorCustomerInfo(
+            managementUrl = "https://billing.stripe.com/portal",
+            duplicateSubscriptionStores = listOf("play_store", "stripe"),
+        )
+        val json = PluginCoder.json.encodeToString(CustomerInfoSurrogate.serializer(), CustomerInfoSurrogate(info))
+        val obj = PluginCoder.json.parseToJsonElement(json).jsonObject
+        assertEquals("https://billing.stripe.com/portal", obj["management_url"]?.jsonPrimitive?.content)
+        val stores = obj["duplicate_subscription_stores"]?.jsonArray?.map { it.jsonPrimitive.content }
+        assertEquals(listOf("play_store", "stripe"), stores)
+    }
+
+    @Test
+    fun `redeem_web_purchase is registered and validates inputs`() = runTest {
+        assertTrue(PluginRequestRouter.availableMethods.contains("redeem_web_purchase"))
+
+        val missing = PluginRequestRouter.route("redeem_web_purchase", "{}")
+        assertTrue(missing is PluginResult.Error)
+        assertEquals(PluginError.DECODING_FAILED, (missing as PluginResult.Error).error.code)
+
+        val invalid = PluginRequestRouter.route("redeem_web_purchase", """{"url":"https://shop.example/open"}""")
+        assertTrue(invalid is PluginResult.Success)
+        val obj = PluginCoder.json.parseToJsonElement((invalid as PluginResult.Success).payload).jsonObject
+        assertEquals("invalid_token", obj["result"]?.jsonPrimitive?.content)
+    }
+}

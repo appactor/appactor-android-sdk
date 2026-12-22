@@ -1,0 +1,973 @@
+package com.appactor.android.backend.client
+
+import com.appactor.android.backend.auth.AppActorAuthHeaderProvider
+import com.appactor.android.backend.dto.AppActorExperimentSummaryDTO
+import java.net.URLEncoder
+import java.util.Locale
+import com.appactor.android.backend.dto.AppActorAttributesPatchRequestDTO
+import com.appactor.android.backend.dto.AppActorBackendErrorDTO
+import com.appactor.android.backend.dto.AppActorBackendErrorEnvelopeDTO
+import com.appactor.android.backend.dto.AppActorCustomerEnvelopeDTO
+import com.appactor.android.backend.dto.AppActorExperimentAssignmentEnvelopeDTO
+import com.appactor.android.backend.dto.AppActorExperimentExposureEnvelopeDTO
+import com.appactor.android.backend.dto.AppActorExperimentExposureRequestDTO
+import com.appactor.android.backend.dto.AppActorExperimentsEvaluateEnvelopeDTO
+import com.appactor.android.backend.dto.AppActorGoogleReceiptRequestDTO
+import com.appactor.android.backend.dto.AppActorGoogleReceiptResponseDTO
+import com.appactor.android.backend.dto.AppActorGoogleRestoreRequestDTO
+import com.appactor.android.backend.dto.AppActorGoogleRestoreResponseDTO
+import com.appactor.android.backend.dto.AppActorGoogleSyncRequestDTO
+import com.appactor.android.backend.dto.AppActorGoogleSyncResponseDTO
+import com.appactor.android.backend.dto.AppActorIdentifyRequestDTO
+import com.appactor.android.backend.dto.AppActorLoginRequestDTO
+import com.appactor.android.backend.dto.AppActorLoginResponseDTO
+import com.appactor.android.backend.dto.AppActorOfferingsEnvelopeDTO
+import com.appactor.android.backend.dto.AppActorRemoteConfigsEnvelopeDTO
+import com.appactor.android.backend.dto.AppActorStripeRedemptionRequestDTO
+import com.appactor.android.backend.dto.AppActorStripeRedemptionResponseDTO
+import com.appactor.android.internal.runtime.throwIfCancellation
+import com.appactor.android.models.AppActorConfiguration
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okio.Buffer
+import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.min
+import kotlin.math.pow
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+
+internal class AppActorHttpBackendClient(
+    private val configuration: AppActorConfiguration,
+    private val okHttpClient: OkHttpClient = OkHttpClient(),
+) : AppActorBackendClient {
+
+    private companion object {
+        const val maxRetries: Int = 3
+        const val maxRetryAfterSeconds: Double = 3600.0
+        const val maxRetryDelaySeconds: Double = 120.0
+        const val signatureTargetPathQuery: String = "path-query"
+        const val remoteConfigRequiresUserContextHeader: String = "X-AppActor-Remote-Config-Requires-User-Context"
+    }
+
+    override suspend fun identify(request: AppActorIdentifyRequestDTO): AppActorBackendHttpResponse<AppActorCustomerEnvelopeDTO> {
+        val httpRequest = buildJsonRequest(
+            url = buildAppActorUrl(configuration.baseUrl, "v1", "payment", "identify"),
+            method = "POST",
+            body = request,
+        )
+        return executeRetryable(httpRequest)
+    }
+
+    override suspend fun login(
+        request: AppActorLoginRequestDTO,
+        stickyToken: String?,
+    ): AppActorBackendHttpResponse<AppActorLoginResponseDTO> {
+        val httpRequest = buildJsonRequest(
+            url = buildAppActorUrl(configuration.baseUrl, "v1", "payment", "login"),
+            method = "POST",
+            body = request,
+            experimentStickyToken = stickyToken,
+        )
+        return executeRetryable(httpRequest)
+    }
+
+    // OkHttp adds default headers after application interceptors. Keep only the HTTP Host
+    // and the catalog allowlist on the wire, including when a caller supplied a cookie jar.
+    private val catalogClient by lazy {
+        okHttpClient.newBuilder().followRedirects(false).addNetworkInterceptor { chain ->
+            val request = chain.request()
+            val builder = request.newBuilder()
+            request.headers.names().filterNot { name ->
+                name.lowercase(Locale.ROOT) in setOf("host", "accept", "accept-encoding", "x-api-key", "if-none-match")
+            }.forEach(builder::removeHeader)
+            chain.proceed(builder.build())
+        }.build()
+    }
+
+    private val pkHash = AppActorResponseSignatureVerifier.sha256Hex(configuration.apiKey.toByteArray())
+    private val unavailableCatalogs = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private data class CatalogValidator(val bodySha256: String?)
+
+    private suspend inline fun <reified T> catalog(
+        resource: String,
+        eTag: String?,
+        bodySha256: String?,
+        query: String? = null,
+        legacy: () -> AppActorBackendHttpResponse<T>,
+    ): AppActorBackendHttpResponse<T> {
+        if (resource !in unavailableCatalogs) {
+            val url = requireNotNull(configuration.baseUrl.toHttpUrlOrNull()).newBuilder()
+                .addPathSegments("v1/public/catalog/$pkHash/$resource")
+                .encodedQuery(query).build()
+            // Pre-catalog entries lack the raw body hash needed to verify a catalog 304.
+            val request = buildGetRequest(url.toString(), if (bodySha256 != null) eTag else null).newBuilder()
+                .tag(CatalogValidator::class.java, CatalogValidator(bodySha256)).build()
+            try {
+                return executeRetryable(request)
+            } catch (error: AppActorBackendException.Http) {
+                if (error.statusCode != 404) throw error
+                unavailableCatalogs.add(resource)
+            }
+        }
+        return legacy()
+    }
+
+    override suspend fun getOfferings(
+        eTag: String?,
+        bodySha256: String?,
+    ): AppActorBackendHttpResponse<AppActorOfferingsEnvelopeDTO> = catalog("offerings", eTag, bodySha256) {
+        legacyOfferings(eTag)
+    }
+
+    private suspend fun legacyOfferings(eTag: String?): AppActorBackendHttpResponse<AppActorOfferingsEnvelopeDTO> {
+        val httpRequest = buildGetRequest(
+            url = buildAppActorUrl(configuration.baseUrl, "v1", "payment", "offerings"),
+            eTag = eTag,
+        )
+        return executeRetryable(httpRequest)
+    }
+
+    override suspend fun getCustomer(
+        appUserId: String,
+        eTag: String?,
+    ): AppActorBackendHttpResponse<AppActorCustomerEnvelopeDTO> {
+        val httpRequest = buildGetRequest(
+            url = buildAppActorUrl(configuration.baseUrl, "v1", "customers", appUserId),
+            eTag = eTag,
+        )
+        return executeRetryable(httpRequest) { statusCode, requestId ->
+            if (statusCode == 404) {
+                throw AppActorBackendException.CustomerNotFound(
+                    appUserId = appUserId,
+                    requestId = requestId,
+                )
+            }
+        }
+    }
+
+    private suspend fun getCatalogRemoteConfigs(
+        appVersion: String?,
+        country: String?,
+        eTag: String?,
+        bodySha256: String?,
+    ): AppActorBackendHttpResponse<AppActorRemoteConfigsEnvelopeDTO> {
+        val version = appVersion?.trim()?.takeIf { it.length <= 64 && Regex("^[vV]?[0-9]").containsMatchIn(it) }
+        val region = country?.takeIf { it.matches(Regex("[a-zA-Z]{2}")) }?.uppercase(Locale.ROOT)
+        val query = listOfNotNull(
+            version?.let { "app_version=" + URLEncoder.encode(it, "UTF-8") },
+            region?.let { "country=$it" },
+        ).joinToString("&").ifEmpty { null }
+        return catalog("remote-config", eTag, bodySha256, query) {
+            legacyRemoteConfigs(null, appVersion, country, eTag)
+        }
+    }
+
+    override suspend fun getRemoteConfigs(
+        appUserId: String?,
+        appVersion: String?,
+        country: String?,
+        eTag: String?,
+        bodySha256: String?,
+    ): AppActorBackendHttpResponse<AppActorRemoteConfigsEnvelopeDTO> =
+        if (appUserId.isNullOrBlank()) getCatalogRemoteConfigs(appVersion, country, eTag, bodySha256)
+        else legacyRemoteConfigs(appUserId, appVersion, country, eTag)
+
+    private suspend fun legacyRemoteConfigs(
+        appUserId: String?,
+        appVersion: String?,
+        country: String?,
+        eTag: String?,
+    ): AppActorBackendHttpResponse<AppActorRemoteConfigsEnvelopeDTO> {
+        val url = buildAppActorUrl(
+            baseUrl = configuration.baseUrl,
+            pathSegments = arrayOf("v1", "remote-config"),
+            queryParameters = listOfNotNull(
+                appVersion?.takeIf { it.isNotBlank() }?.let { "app_version" to it },
+                country?.takeIf { it.isNotBlank() }?.let { "country" to it },
+                appUserId?.takeIf { it.isNotBlank() }?.let { "app_user_id" to it },
+            ),
+        )
+        val httpRequest = buildGetRequest(
+            url = url,
+            eTag = eTag,
+        )
+        return executeRetryable(httpRequest)
+    }
+
+    override suspend fun postExperimentAssignment(
+        experimentKey: String,
+        appUserId: String,
+        appVersion: String?,
+        country: String?,
+        stickyToken: String?,
+    ): AppActorBackendHttpResponse<AppActorExperimentAssignmentEnvelopeDTO> {
+        val url = buildAppActorUrl(
+            baseUrl = configuration.baseUrl,
+            pathSegments = arrayOf("v1", "experiments", experimentKey, "assignments"),
+            queryParameters = listOf(
+                "app_user_id" to appUserId,
+            ) + listOfNotNull(
+                appVersion?.takeIf { it.isNotBlank() }?.let { "app_version" to it },
+                country?.takeIf { it.isNotBlank() }?.let { "country" to it },
+            ),
+        )
+        val path = extractPath(url)
+        val builder = Request.Builder()
+            .url(url)
+            .post(ByteArray(0).toRequestBody(null))
+            .header("Accept", "application/json")
+        applyExperimentStickyHeader(builder, stickyToken)
+        AppActorAuthHeaderProvider.apply(builder, configuration, path)
+        return executeRetryable(builder.build())
+    }
+
+    override suspend fun postExperimentsEvaluate(
+        appUserId: String,
+        appVersion: String?,
+        country: String?,
+        stickyToken: String?,
+    ): AppActorBackendHttpResponse<AppActorExperimentsEvaluateEnvelopeDTO> {
+        val url = buildAppActorUrl(
+            baseUrl = configuration.baseUrl,
+            pathSegments = arrayOf("v1", "experiments", "evaluate"),
+            queryParameters = listOf(
+                "app_user_id" to appUserId,
+            ) + listOfNotNull(
+                appVersion?.takeIf { it.isNotBlank() }?.let { "app_version" to it },
+                country?.takeIf { it.isNotBlank() }?.let { "country" to it },
+            ),
+        )
+        val path = extractPath(url)
+        val builder = Request.Builder()
+            .url(url)
+            .post(ByteArray(0).toRequestBody(null))
+            .header("Accept", "application/json")
+        applyExperimentStickyHeader(builder, stickyToken)
+        AppActorAuthHeaderProvider.apply(builder, configuration, path)
+        return executeRetryable(builder.build())
+    }
+
+    override suspend fun postExperimentExposure(
+        appUserId: String,
+        request: AppActorExperimentExposureRequestDTO,
+        stickyToken: String?,
+    ): AppActorBackendHttpResponse<AppActorExperimentExposureEnvelopeDTO> {
+        val url = buildAppActorUrl(
+            baseUrl = configuration.baseUrl,
+            pathSegments = arrayOf("v1", "experiments", "exposures"),
+            queryParameters = listOf("app_user_id" to appUserId),
+        )
+        val httpRequest = buildJsonRequest(
+            url = url,
+            method = "POST",
+            body = request,
+            experimentStickyToken = stickyToken,
+        )
+        return executeSingleAttempt(httpRequest)
+    }
+
+    override suspend fun patchUserAttributes(
+        appUserId: String,
+        request: AppActorAttributesPatchRequestDTO,
+    ): AppActorBackendHttpResponse<Unit> {
+        val httpRequest = buildJsonRequest(
+            url = buildAppActorUrl(configuration.baseUrl, "v1", "payment", "users", appUserId, "attributes"),
+            method = "PATCH",
+            body = request,
+        )
+        return executeRetryable(httpRequest)
+    }
+
+    override suspend fun deleteUserAttribute(
+        appUserId: String,
+        key: String,
+    ): AppActorBackendHttpResponse<Unit> {
+        val path = buildAppActorUrl(configuration.baseUrl, "v1", "payment", "users", appUserId, "attributes", key)
+        val builder = Request.Builder()
+            .url(path)
+            .delete()
+            .header("Accept", "application/json")
+        AppActorAuthHeaderProvider.apply(builder, configuration, extractPath(path))
+        return executeRetryable(builder.build())
+    }
+
+    override suspend fun postGoogleReceipt(
+        request: AppActorGoogleReceiptRequestDTO,
+    ): AppActorBackendHttpResponse<AppActorGoogleReceiptResponseDTO> {
+        val httpRequest = buildJsonRequest(
+            url = buildAppActorUrl(configuration.baseUrl, "v1", "payment", "receipts", "google"),
+            method = "POST",
+            body = request,
+        )
+        return executeSingleAttempt(httpRequest)
+    }
+
+    override suspend fun postGoogleRestore(
+        request: AppActorGoogleRestoreRequestDTO,
+    ): AppActorBackendHttpResponse<AppActorGoogleRestoreResponseDTO> {
+        val httpRequest = buildJsonRequest(
+            url = buildAppActorUrl(configuration.baseUrl, "v1", "payment", "restore", "google"),
+            method = "POST",
+            body = request,
+        )
+        return executeRetryable(httpRequest)
+    }
+
+    override suspend fun postGoogleSync(
+        request: AppActorGoogleSyncRequestDTO,
+    ): AppActorBackendHttpResponse<AppActorGoogleSyncResponseDTO> {
+        val httpRequest = buildJsonRequest(
+            url = buildAppActorUrl(configuration.baseUrl, "v1", "payment", "sync", "google"),
+            method = "POST",
+            body = request,
+        )
+        return executeRetryable(httpRequest)
+    }
+
+    override suspend fun postStripeRedemption(
+        request: AppActorStripeRedemptionRequestDTO,
+    ): AppActorBackendHttpResponse<AppActorStripeRedemptionResponseDTO> {
+        val httpRequest = buildJsonRequest(
+            url = buildAppActorUrl(configuration.baseUrl, "v1", "payment", "redemptions", "stripe"),
+            method = "POST",
+            body = request,
+        )
+        // Single attempt — redemption tokens are single-use and must not be retried automatically.
+        return executeSingleAttempt(httpRequest)
+    }
+
+    private inline fun <reified T> buildJsonRequest(
+        url: String,
+        method: String,
+        body: T,
+        experimentStickyToken: String? = null,
+    ): Request {
+        val jsonBody = AppActorBackendJson.instance.encodeToString(body)
+        val path = extractPath(url)
+        val builder = Request.Builder()
+            .url(url)
+            .method(
+                method,
+                jsonBody.toRequestBody("application/json; charset=utf-8".toMediaType()),
+            )
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/json")
+
+        applyExperimentStickyHeader(builder, experimentStickyToken)
+        AppActorAuthHeaderProvider.apply(builder, configuration, path)
+        return builder.build()
+    }
+
+    private fun applyExperimentStickyHeader(
+        builder: Request.Builder,
+        stickyToken: String?,
+    ) {
+        val sanitized = AppActorExperimentStickyHeader.sanitize(stickyToken) ?: return
+        builder.header(AppActorExperimentStickyHeader.HEADER_NAME, sanitized)
+    }
+
+    private fun buildGetRequest(
+        url: String,
+        eTag: String? = null,
+    ): Request {
+        val path = extractPath(url)
+        val builder = Request.Builder()
+            .url(url)
+            .get()
+            .header("Accept", "application/json")
+
+        if (!eTag.isNullOrBlank()) {
+            builder.header("If-None-Match", eTag)
+        }
+
+        AppActorAuthHeaderProvider.apply(builder, configuration, path)
+        return builder.build()
+    }
+
+    private suspend inline fun <reified T> executeSingleAttempt(
+        request: Request,
+    ): AppActorBackendHttpResponse<T> = executeInternal(
+        initialRequest = request,
+        retryEnabled = false,
+    )
+
+    private suspend inline fun <reified T> executeRetryable(
+        request: Request,
+        noinline additionalNonRetryableHandler: ((statusCode: Int, requestId: String?) -> Unit)? = null,
+    ): AppActorBackendHttpResponse<T> = executeInternal(
+        initialRequest = request,
+        retryEnabled = true,
+        additionalNonRetryableHandler = additionalNonRetryableHandler,
+    )
+
+    private suspend inline fun <reified T> executeInternal(
+        initialRequest: Request,
+        retryEnabled: Boolean,
+        noinline additionalNonRetryableHandler: ((statusCode: Int, requestId: String?) -> Unit)? = null,
+    ): AppActorBackendHttpResponse<T> = withContext(Dispatchers.IO) {
+        val totalAttempts = if (retryEnabled) maxRetries else 1
+        var lastError: AppActorBackendException = AppActorBackendException.Network(
+            description = "Backend request failed.",
+        )
+        var retryAfterOverride: Double? = null
+
+        for (attempt in 0 until totalAttempts) {
+            if (attempt > 0) {
+                val baseDelay = min(2.0.pow((attempt - 1).toDouble()), 30.0)
+                val ownDelay = baseDelay + kotlin.random.Random.nextDouble(0.0, baseDelay)
+                val resolvedDelay = min(maxOf(ownDelay, retryAfterOverride ?: 0.0), maxRetryDelaySeconds)
+                retryAfterOverride = null
+                delay((resolvedDelay * 1_000).toLong())
+            }
+
+            val request = requestForAttempt(
+                initialRequest = initialRequest,
+                attempt = attempt,
+            )
+
+            try {
+                val rawResponse = executeRevalidating(request, initialRequest)
+                val errorEnvelope = parseErrorEnvelope(rawResponse.rawBody)
+                val resolvedRequestId = errorEnvelope?.requestId ?: rawResponse.requestId
+
+                when (rawResponse.statusCode) {
+                    304 -> {
+                        return@withContext AppActorBackendHttpResponse(
+                            body = null,
+                            statusCode = rawResponse.statusCode,
+                            requestId = resolvedRequestId,
+                            eTag = rawResponse.eTag,
+                            isNotModified = true,
+                            signatureHeaders = rawResponse.signatureHeaders,
+                            signatureVerified = rawResponse.signatureVerified,
+                            remoteConfigRequiresUserContext = rawResponse.remoteConfigRequiresUserContext,
+                            bodySha256 = rawResponse.bodySha256,
+                            experiments = rawResponse.experiments,
+                            customerPollTtl = rawResponse.customerPollTtl,
+                            experimentStickyAction = rawResponse.experimentStickyAction,
+                            experimentStickyToken = rawResponse.experimentStickyToken,
+                        )
+                    }
+
+                    in 200..299 -> {
+                        val decoded = decodeSuccessBody<T>(rawResponse.rawBody, resolvedRequestId)
+                        val resolvedStickyToken = rawResponse.experimentStickyToken ?: extractBodyStickyToken(decoded)
+
+                        return@withContext AppActorBackendHttpResponse(
+                            body = decoded,
+                            statusCode = rawResponse.statusCode,
+                            requestId = resolvedRequestId,
+                            eTag = rawResponse.eTag,
+                            isNotModified = false,
+                            signatureHeaders = rawResponse.signatureHeaders,
+                            signatureVerified = rawResponse.signatureVerified,
+                            remoteConfigRequiresUserContext = rawResponse.remoteConfigRequiresUserContext,
+                            bodySha256 = rawResponse.bodySha256,
+                            experiments = rawResponse.experiments,
+                            customerPollTtl = rawResponse.customerPollTtl,
+                            experimentStickyAction = rawResponse.experimentStickyAction,
+                            experimentStickyToken = resolvedStickyToken,
+                        )
+                    }
+
+                    429 -> {
+                        additionalNonRetryableHandler?.invoke(rawResponse.statusCode, resolvedRequestId)
+                        val parsedRetryAfter = parseRetryAfterHeader(rawResponse.retryAfterHeader)
+                        lastError = AppActorBackendException.Http(
+                            statusCode = rawResponse.statusCode,
+                            requestId = resolvedRequestId,
+                            error = errorEnvelope?.error,
+                            rawBodyLength = rawResponse.rawBody?.length,
+                            retryAfterSeconds = parsedRetryAfter,
+                            signatureVerified = rawResponse.signatureVerified,
+                        )
+                        retryAfterOverride = parsedRetryAfter
+                        if (attempt < totalAttempts - 1) {
+                            continue
+                        }
+                        throw lastError
+                    }
+
+                    in 500..599 -> {
+                        val parsedRetryAfter = parseRetryAfterHeader(rawResponse.retryAfterHeader)
+                        lastError = AppActorBackendException.Http(
+                            statusCode = rawResponse.statusCode,
+                            requestId = resolvedRequestId,
+                            error = errorEnvelope?.error,
+                            rawBodyLength = rawResponse.rawBody?.length,
+                            retryAfterSeconds = parsedRetryAfter,
+                            signatureVerified = rawResponse.signatureVerified,
+                        )
+                        retryAfterOverride = parsedRetryAfter
+                        if (attempt < totalAttempts - 1) {
+                            continue
+                        }
+                        throw lastError
+                    }
+
+                    else -> {
+                        val httpError = AppActorBackendException.Http(
+                            statusCode = rawResponse.statusCode,
+                            requestId = resolvedRequestId,
+                            error = errorEnvelope?.error,
+                            rawBodyLength = rawResponse.rawBody?.length,
+                            signatureVerified = rawResponse.signatureVerified,
+                        )
+                        val isUnsignedTransient4xx = rawResponse.statusCode == 408 ||
+                            (rawResponse.statusCode in 400..499 &&
+                                configuration.options.verifyResponseSignatures &&
+                                configuration.options.requireResponseSignatures &&
+                                !rawResponse.signatureVerified)
+                        // The backend asks the SDK to re-drive a login that met a merge in progress,
+                        // or an unsigned 4xx / 408 proxy/WAF response may clear on retry.
+                        if (rawResponse.statusCode == 404 && request.tag(CatalogValidator::class.java) != null) throw httpError
+                        if ((httpError.isConcurrentMerge || isUnsignedTransient4xx) && attempt < totalAttempts - 1) {
+                            lastError = httpError
+                            continue
+                        }
+                        if (rawResponse.signatureVerified) {
+                            additionalNonRetryableHandler?.invoke(rawResponse.statusCode, resolvedRequestId)
+                        }
+                        throw httpError
+                    }
+                }
+            } catch (backendException: AppActorBackendException.Signature) {
+                throw backendException
+            } catch (backendException: AppActorBackendException.Decoding) {
+                throw backendException
+            } catch (backendException: AppActorBackendException.CustomerNotFound) {
+                throw backendException
+            } catch (backendException: AppActorBackendException.Http) {
+                throw backendException
+            } catch (ioException: IOException) {
+                // A call cancelled with its coroutine ends here; that is no network failure.
+                currentCoroutineContext().ensureActive()
+                lastError = AppActorBackendException.Network(
+                    description = "Backend request failed.",
+                    throwable = ioException,
+                )
+                if (attempt < totalAttempts - 1) {
+                    continue
+                }
+                throw lastError
+            } catch (throwable: Throwable) {
+                throwIfCancellation(throwable)
+                lastError = AppActorBackendException.Network(
+                    description = "Backend request failed.",
+                    throwable = throwable,
+                )
+                if (retryEnabled && attempt < totalAttempts - 1) {
+                    continue
+                }
+                throw lastError
+            }
+        }
+
+        throw lastError
+    }
+
+    private fun requestForAttempt(
+        initialRequest: Request,
+        attempt: Int,
+    ): Request = if (attempt == 0) initialRequest else resigned(initialRequest)
+
+    // A fresh nonce and auth headers, without If-None-Match.
+    private fun resigned(initialRequest: Request): Request {
+        val builder = initialRequest.newBuilder()
+            .removeHeader("If-None-Match")
+        AppActorAuthHeaderProvider.apply(builder, configuration, initialRequest.url.encodedPath)
+        return builder.build()
+    }
+
+    /**
+     * OkHttp silently re-sends a request whose connection failed after the backend had it, nonce
+     * included, and the backend answers the replayed nonce with a 409. The request went through,
+     * so it is sent again, once, with a fresh nonce.
+     */
+    private suspend fun executeResendingReplayedNonce(request: Request, initialRequest: Request): RawBackendResponse {
+        val response = executeRaw(request)
+        if (request.body?.isOneShot() == true || !response.isReplayedNonce()) return response
+        val resent = executeRaw(resigned(initialRequest))
+        if (resent.isReplayedNonce()) throw IOException("Response signing nonce was replayed twice.")
+        return resent
+    }
+
+    /**
+     * A 304 revalidates only the validator its own request sent. A nonce signature doesn't cover
+     * the ETag, so a proxy that rewrote If-None-Match to `*` once would otherwise get the cached
+     * body re-stamped with the server's current ETag, and every genuine 304 after it would keep it.
+     * One that doesn't (unsigned, or for another ETag) is fetched once more without the validator;
+     * a 304 to a request that sent none is refused.
+     */
+    private suspend fun executeRevalidating(request: Request, initialRequest: Request): RawBackendResponse {
+        val response = executeResendingReplayedNonce(request, initialRequest)
+        if (response.revalidatesSentETag()) return response
+        if (response.sentETag == null) throw response.notModifiedFailure()
+        val refetched = executeResendingReplayedNonce(resigned(initialRequest), initialRequest)
+        if (!refetched.revalidatesSentETag()) throw refetched.notModifiedFailure()
+        return refetched
+    }
+
+    /** True for anything but a 304, and for a verified empty-body 304 of the ETag its request sent (W/ aside). */
+    private fun RawBackendResponse.revalidatesSentETag(): Boolean {
+        if (statusCode != 304) return true
+        if (!rawBody.isNullOrEmpty()) return false
+        val sent = sentETag ?: return false
+        if (isUnverified()) return false
+        return eTag == null || eTag.removePrefix("W/") == sent.removePrefix("W/")
+    }
+
+    private fun RawBackendResponse.notModifiedFailure(): AppActorBackendException =
+        if (isUnverified()) {
+            AppActorBackendException.Signature(
+                result = AppActorResponseSignatureVerifier.VerificationResult.SignatureMissing,
+                requestId = requestId,
+            )
+        } else {
+            AppActorBackendException.Http(
+                statusCode = 304,
+                requestId = requestId,
+                error = AppActorBackendErrorDTO(
+                    code = "CACHE_INCONSISTENCY",
+                    message = "Server returned 304 for a validator this request did not send",
+                ),
+                signatureVerified = signatureVerified,
+            )
+        }
+
+    private fun RawBackendResponse.isUnverified(): Boolean =
+        configuration.options.verifyResponseSignatures && !signatureVerified
+
+    private fun parseErrorEnvelope(rawBody: String?): AppActorBackendErrorEnvelopeDTO? {
+        return rawBody
+            ?.takeIf { it.isNotBlank() }
+            ?.let {
+                runCatching {
+                    AppActorBackendJson.instance.decodeFromString<AppActorBackendErrorEnvelopeDTO>(it)
+                }.getOrNull()
+            }
+    }
+
+    private inline fun <reified T> decodeSuccessBody(
+        rawBody: String?,
+        requestId: String?,
+    ): T {
+        if (T::class == Unit::class) {
+            @Suppress("UNCHECKED_CAST")
+            return Unit as T
+        }
+        val bodyString = rawBody ?: throw AppActorBackendException.Decoding(
+            description = "Response body was null.",
+            requestId = requestId,
+        )
+        return runCatching {
+            AppActorBackendJson.instance.decodeFromString<T>(bodyString)
+        }.getOrElse { throwable ->
+            throw AppActorBackendException.Decoding(
+                description = "Failed to decode backend response.",
+                requestId = requestId,
+                throwable = throwable,
+            )
+        }
+    }
+
+    private fun parseRetryAfterHeader(value: String?): Double? {
+        val raw = value?.trim().orEmpty()
+        if (raw.isEmpty()) return null
+
+        val seconds = raw.toDoubleOrNull()
+        if (seconds != null && seconds > 0 && seconds <= maxRetryAfterSeconds) {
+            return seconds
+        }
+        return null
+    }
+
+    private fun extractRequestId(rawBody: String?): String? {
+        val jsonString = rawBody?.takeIf { it.isNotBlank() } ?: return null
+        return runCatching {
+            AppActorBackendJson.instance
+                .parseToJsonElement(jsonString)
+                .jsonObject["requestId"]
+                ?.jsonPrimitive
+                ?.contentOrNull
+        }.getOrNull()
+    }
+
+    private suspend fun executeRaw(request: Request): RawBackendResponse = coroutineScope {
+        val client = if (request.tag(CatalogValidator::class.java) != null) catalogClient else okHttpClient
+        val call = client.newCall(request)
+        val finished = AtomicBoolean(false)
+        // A blocking execute() doesn't see the coroutine's cancellation and would run on to
+        // OkHttp's timeouts, holding up reset(), which waits for the runtime's work to end.
+        val canceller = launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                awaitCancellation()
+            } finally {
+                if (!finished.get()) call.cancel()
+            }
+        }
+        try {
+            executeCall(call, request)
+        } finally {
+            finished.set(true)
+            canceller.cancel()
+        }
+    }
+
+    private fun executeCall(call: Call, request: Request): RawBackendResponse {
+        try {
+            call.execute().use { response ->
+                val statusCode = response.code
+                val rawBytes = response.body?.bytes()
+                val rawBody = rawBytes?.toString(Charsets.UTF_8)
+                val requestId = response.header("X-Request-Id") ?: extractRequestId(rawBody)
+                val eTag = response.header("ETag")
+                val signatureHeaders = AppActorResponseSignatureHeaders.fromHeaders(response.headers)
+                val retryAfterHeader = response.header("Retry-After")
+                val remoteConfigRequiresUserContext = parseBooleanHeader(
+                    response.header(remoteConfigRequiresUserContextHeader),
+                )
+                val experimentStickyToken = AppActorExperimentStickyHeader.sanitize(
+                    response.header(AppActorExperimentStickyHeader.HEADER_NAME),
+                )
+                val signatureVerified = verifyResponseSignature(
+                    request = request,
+                    statusCode = statusCode,
+                    signatureHeaders = signatureHeaders,
+                    rawBytes = rawBytes ?: ByteArray(0),
+                    eTag = eTag,
+                    httpDateHeader = response.header("Date"),
+                    requestId = requestId,
+                )
+
+                return RawBackendResponse(
+                    statusCode = statusCode,
+                    sentETag = request.header("If-None-Match"),
+                    rawBody = rawBody,
+                    requestId = requestId,
+                    eTag = eTag,
+                    signatureHeaders = signatureHeaders,
+                    signatureVerified = signatureVerified,
+                    retryAfterHeader = retryAfterHeader,
+                    bodySha256 = signatureHeaders?.bodySha256,
+                    experiments = AppActorExperimentSummaryDTO(
+                        hasActive = parseBooleanHeader(response.header("X-AppActor-Has-Active-Experiments")),
+                        revision = response.header("X-AppActor-Experiments-Revision"),
+                        negativeTtlSeconds = response.header("X-AppActor-Experiments-Negative-Ttl")?.toLongOrNull(),
+                    ),
+                    customerPollTtl = response.header("X-AppActor-Customer-Poll-Ttl")?.toLongOrNull(),
+                    remoteConfigRequiresUserContext = remoteConfigRequiresUserContext,
+                    experimentStickyToken = experimentStickyToken,
+                    experimentStickyAction = when (response.header("X-AppActor-Experiment-Sticky-Action")?.trim()?.lowercase()) {
+                        "keep" -> AppActorExperimentStickyAction.Keep
+                        "replace" -> AppActorExperimentStickyAction.Replace
+                        "clear" -> AppActorExperimentStickyAction.Clear
+                        else -> null
+                    },
+                )
+            }
+        } catch (backendException: AppActorBackendException) {
+            throw backendException
+        } catch (ioException: IOException) {
+            throw ioException
+        } catch (throwable: Throwable) {
+            throw AppActorBackendException.Network(
+                description = "Backend request failed.",
+                throwable = throwable,
+            )
+        }
+    }
+
+    private fun verifyResponseSignature(
+        request: Request,
+        statusCode: Int,
+        signatureHeaders: AppActorResponseSignatureHeaders?,
+        rawBytes: ByteArray,
+        eTag: String?,
+        httpDateHeader: String?,
+        requestId: String?,
+    ): Boolean {
+        if (!configuration.options.verifyResponseSignatures) {
+            return false
+        }
+        val isSuccessOrNotModified = statusCode in 200..299 || statusCode == 304
+        val isClientError = statusCode in 400..499
+        if (!isSuccessOrNotModified && !isClientError) {
+            return false
+        }
+        val validator = request.tag(CatalogValidator::class.java)
+        if (isSuccessOrNotModified && (validator != null || signatureHeaders?.mode.equals("catalog-v1", true))) {
+            if (statusCode == 304 && signatureHeaders == null) return false
+            if (validator == null || signatureHeaders == null || !signatureHeaders.mode.equals("catalog-v1", true)) {
+                throw AppActorBackendException.Signature(
+                    AppActorResponseSignatureVerifier.VerificationResult.SignatureMissing, requestId,
+                )
+            }
+            val result = AppActorResponseSignatureVerifier.verifyCatalog(
+                signatureHeaders, rawBytes, configuration.apiKey, request.url.pathAndQuery(), eTag,
+                statusCode, request.header("If-None-Match"), validator.bodySha256, httpDateHeader,
+            )
+            if (statusCode == 304 && result == AppActorResponseSignatureVerifier.VerificationResult.SignatureMissing) {
+                return false
+            }
+            if (result != AppActorResponseSignatureVerifier.VerificationResult.Success) {
+                throw AppActorBackendException.Signature(result, requestId)
+            }
+            return true
+        }
+        val sentNonce: String? = request.header("X-AppActor-Nonce")
+        val requestBinding = request
+            .takeIf {
+                it.header(AppActorAuthHeaderProvider.SIGNATURE_BINDING_HEADER) ==
+                    AppActorAuthHeaderProvider.SIGNATURE_BINDING_REQUEST
+            }
+            ?.let(::signatureRequestBinding)
+        val signedStatusCode = statusCode.takeIf {
+            sentNonce != null && request.header("X-AppActor-Signature-Status") == "include"
+        }
+
+        val result = AppActorResponseSignatureVerifier.verifyWithClockCalibration(
+            headers = signatureHeaders,
+            body = rawBytes.toString(Charsets.UTF_8),
+            sentNonce = sentNonce,
+            apiKey = configuration.apiKey,
+            requestPath = signatureRequestTarget(request),
+            eTag = eTag.orEmpty(),
+            requestBinding = requestBinding,
+            statusCode = signedStatusCode,
+            httpDateHeader = httpDateHeader,
+        )
+        if (isClientError) {
+            return result == AppActorResponseSignatureVerifier.VerificationResult.Success
+        }
+        // A 304 without its signature is left to the 304 check, which fetches once more without
+        // the validator (as iOS does).
+        if (statusCode == 304 &&
+            (result == AppActorResponseSignatureVerifier.VerificationResult.SigningNotSupported ||
+                result == AppActorResponseSignatureVerifier.VerificationResult.SignatureMissing)
+        ) {
+            return false
+        }
+        return when (result) {
+            AppActorResponseSignatureVerifier.VerificationResult.Success -> true
+            AppActorResponseSignatureVerifier.VerificationResult.SigningNotSupported -> {
+                // The backend signs every JSON response on the nonce and the salt routes alike, so
+                // an unsigned one had its signature stripped on the way.
+                if (configuration.options.requireResponseSignatures) {
+                    throw AppActorBackendException.Signature(
+                        result = AppActorResponseSignatureVerifier.VerificationResult.SignatureMissing,
+                        requestId = requestId,
+                    )
+                }
+                false
+            }
+            else -> throw AppActorBackendException.Signature(
+                result = result,
+                requestId = requestId,
+            )
+        }
+    }
+
+    private fun signatureRequestTarget(request: Request): String {
+        if (request.header("X-AppActor-Signature-Target") != signatureTargetPathQuery) {
+            return request.url.encodedPath
+        }
+        return request.url.pathAndQuery()
+    }
+
+    // The target is the path + query as sent: the backend reads it back from the URL it received.
+    private fun signatureRequestBinding(request: Request): String {
+        val body = Buffer().also { buffer -> request.body?.writeTo(buffer) }.readByteArray()
+        return AppActorResponseSignatureVerifier.requestBinding(request.method, request.url.pathAndQuery(), body)
+    }
+
+    private fun HttpUrl.pathAndQuery(): String {
+        val query = encodedQuery
+        return if (query.isNullOrEmpty()) encodedPath else "$encodedPath?$query"
+    }
+
+    // A 409 the backend marks only by its message.
+    private fun AppActorBackendErrorEnvelopeDTO?.isConflict(statusCode: Int, message: String): Boolean =
+        statusCode == 409 && this?.error?.message?.contains(message, ignoreCase = true) == true
+
+    private fun RawBackendResponse.isReplayedNonce(): Boolean =
+        statusCode == 409 && parseErrorEnvelope(rawBody).isConflict(statusCode, "nonce has already been used")
+
+    private fun extractBodyStickyToken(decoded: Any?): String? {
+        return when (decoded) {
+            is AppActorExperimentsEvaluateEnvelopeDTO ->
+                AppActorExperimentStickyHeader.sanitize(decoded.data.stickyToken)
+            is AppActorExperimentAssignmentEnvelopeDTO ->
+                AppActorExperimentStickyHeader.sanitize(decoded.data.stickyToken)
+            else -> null
+        }
+    }
+
+    private fun parseBooleanHeader(value: String?): Boolean? {
+        return when (value?.trim()?.lowercase()) {
+            "true", "1", "yes" -> true
+            "false", "0", "no" -> false
+            else -> null
+        }
+    }
+}
+
+private fun extractPath(url: String): String =
+    requireNotNull(url.toHttpUrlOrNull()) { "Invalid URL: $url" }.encodedPath
+
+internal fun buildAppActorUrl(
+    baseUrl: String,
+    vararg pathSegments: String,
+): String {
+    return buildAppActorUrl(baseUrl, pathSegments = pathSegments, queryParameters = emptyList())
+}
+
+internal fun buildAppActorUrl(
+    baseUrl: String,
+    pathSegments: Array<out String>,
+    queryParameters: List<Pair<String, String>> = emptyList(),
+): String {
+    val baseHttpUrl = requireNotNull(baseUrl.toHttpUrlOrNull()) {
+        "Invalid AppActor base URL: $baseUrl"
+    }
+
+    val builder = baseHttpUrl.newBuilder()
+    pathSegments.forEach(builder::addPathSegment)
+    queryParameters.forEach { (key, value) ->
+        builder.addQueryParameter(key, value)
+    }
+    return builder.build().toString()
+}
+
+private data class RawBackendResponse(
+    val statusCode: Int,
+    val bodySha256: String?,
+    val experiments: AppActorExperimentSummaryDTO,
+    val customerPollTtl: Long?,
+    val sentETag: String?,
+    val rawBody: String?,
+    val requestId: String?,
+    val eTag: String?,
+    val signatureHeaders: AppActorResponseSignatureHeaders?,
+    val signatureVerified: Boolean,
+    val retryAfterHeader: String?,
+    val remoteConfigRequiresUserContext: Boolean?,
+    val experimentStickyToken: String?,
+    val experimentStickyAction: AppActorExperimentStickyAction?,
+)
