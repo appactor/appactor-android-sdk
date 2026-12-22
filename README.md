@@ -22,11 +22,13 @@ AppActor handles in-app purchases, subscriptions, and entitlements so you can fo
 
 ```kotlin
 dependencies {
-    implementation("com.appactor:appactor-android:0.0.1")
+    implementation("com.appactor.sdk:appactor-android:0.0.1")
 }
 ```
 
-## Migrating to 3.0.2
+The Flutter, React Native and Capacitor bridges use `com.appactor.sdk:appactor-plugin:0.0.1`, which pulls in the core library. Native Android apps only need `appactor-android`.
+
+## API usage
 
 Use `offering(key)` for a single offering and `experiment(key)` for a typed experiment. Pass an `AppActorPackage` to `purchase`. A successful `logOut()` returns Unit. Read customer and purchase timestamps directly as nullable `java.time.Instant` values.
 
