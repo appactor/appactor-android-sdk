@@ -52,6 +52,7 @@ internal object AppActorReceiptRequestBuilder {
             countryCode = item.countryCode,
             offeringId = item.offeringId,
             packageId = item.packageId,
+            integrationInstallId = item.integrationInstallId,
         )
     }
 

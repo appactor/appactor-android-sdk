@@ -4,6 +4,9 @@ package com.appactor.android.api {
   public final class AppActor {
     method public suspend Object? activeEntitlementKeysOffline(kotlin.coroutines.Continuation<? super java.util.Set<? extends java.lang.String>>);
     method public boolean canMakePurchases(optional java.util.Set<? extends com.appactor.android.models.AppActorStoreCapability> requiredCapabilities);
+    method public suspend Object? clearIntegrationIdentifier(com.appactor.android.models.AppActorIntegrationIdentifier identifier, kotlin.coroutines.Continuation<? super kotlin.Unit>);
+    method public suspend Object? collectDeviceIdentifiers(kotlin.coroutines.Continuation<? super kotlin.Unit>);
+    method public suspend Object? configure(android.content.Context context, String apiKey, optional String? appUserId, optional com.appactor.android.models.AppActorOptions options, com.appactor.android.models.AppActorIntegrationEnvironment? integrationEnvironment, kotlin.coroutines.Continuation<? super kotlin.Unit>);
     method public suspend Object? configure(android.content.Context context, String apiKey, optional String? appUserId, optional com.appactor.android.models.AppActorOptions options, kotlin.coroutines.Continuation<? super kotlin.Unit>);
     method public suspend Object? drainReceiptQueueAndRefreshCustomer(kotlin.coroutines.Continuation<? super com.appactor.android.models.AppActorCustomerInfo>);
     method public suspend Object? experiment(String experimentKey, kotlin.coroutines.Continuation<? super com.appactor.android.models.AppActorExperiment>);
@@ -46,6 +49,9 @@ package com.appactor.android.api {
     method public void setFallbackOfferings(byte[] jsonData);
     method public void setFallbackOfferings(java.io.File file);
     method public void setFallbackOfferings(java.io.InputStream inputStream);
+    method public suspend Object? setIntegrationConsent(com.appactor.android.models.AppActorIntegrationConsentPurpose purpose, com.appactor.android.models.AppActorIntegrationConsentDecision decision, kotlin.coroutines.Continuation<? super kotlin.Unit>);
+    method public suspend Object? setIntegrationIdentifier(com.appactor.android.models.AppActorIntegrationIdentifier identifier, String value, kotlin.coroutines.Continuation<? super kotlin.Unit>);
+    method public suspend Object? setIntegrationIdentifiers(java.util.Map<com.appactor.android.models.AppActorIntegrationIdentifier,java.lang.String> identifiers, kotlin.coroutines.Continuation<? super kotlin.Unit>);
     method public void setLogHandler(kotlin.jvm.functions.Function4<? super java.lang.String,? super java.lang.String,? super java.lang.String,? super java.lang.String,kotlin.Unit>? handler);
     method public void setLogLevel(com.appactor.android.models.AppActorLogLevel level);
     method public void setOnCustomerInfoChanged(kotlin.jvm.functions.Function1<? super com.appactor.android.models.AppActorCustomerInfo,kotlin.Unit>?);
@@ -737,6 +743,69 @@ package com.appactor.android.models {
     method public com.appactor.android.models.AppActorExperimentTarget.Unknown copy(String type);
     method public String getType();
     property public final String type;
+  }
+
+  public enum AppActorIntegrationConsentDecision {
+    method public String getWireValue();
+    property public final String wireValue;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationConsentDecision Denied;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationConsentDecision Granted;
+    field public static final com.appactor.android.models.AppActorIntegrationConsentDecision.Companion Companion;
+  }
+
+  public static final class AppActorIntegrationConsentDecision.Companion {
+    method public com.appactor.android.models.AppActorIntegrationConsentDecision? fromWireValue(String? value);
+  }
+
+  public enum AppActorIntegrationConsentPurpose {
+    method public String getWireValue();
+    property public final String wireValue;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationConsentPurpose Advertising;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationConsentPurpose AnalyticsIdentity;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationConsentPurpose Attribution;
+    field public static final com.appactor.android.models.AppActorIntegrationConsentPurpose.Companion Companion;
+  }
+
+  public static final class AppActorIntegrationConsentPurpose.Companion {
+    method public com.appactor.android.models.AppActorIntegrationConsentPurpose? fromWireValue(String? value);
+  }
+
+  public enum AppActorIntegrationEnvironment {
+    method public String getWireValue();
+    property public final String wireValue;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationEnvironment Production;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationEnvironment Sandbox;
+    field public static final com.appactor.android.models.AppActorIntegrationEnvironment.Companion Companion;
+  }
+
+  public static final class AppActorIntegrationEnvironment.Companion {
+    method public com.appactor.android.models.AppActorIntegrationEnvironment? fromWireValue(String? value);
+  }
+
+  public enum AppActorIntegrationIdentifier {
+    method public String getWireValue();
+    property public final String wireValue;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier AdjustAdid;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier AmplitudeDeviceId;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier AmplitudeUserId;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier AppMetricaDeviceId;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier AppMetricaProfileId;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier AppsFlyerId;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier BranchDeveloperIdentity;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier BrazeExternalId;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier Ga4AppInstanceId;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier Ga4ClientId;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier MetaFbc;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier MetaFbp;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier MixpanelDistinctId;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier OneSignalExternalId;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier PostHogDistinctId;
+    enum_constant public static final com.appactor.android.models.AppActorIntegrationIdentifier SingularDeviceId;
+    field public static final com.appactor.android.models.AppActorIntegrationIdentifier.Companion Companion;
+  }
+
+  public static final class AppActorIntegrationIdentifier.Companion {
+    method public com.appactor.android.models.AppActorIntegrationIdentifier? fromWireValue(String? value);
   }
 
   public enum AppActorLogLevel {

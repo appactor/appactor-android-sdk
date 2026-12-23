@@ -10,6 +10,10 @@ import com.appactor.android.models.AppActorConfigValueType
 import com.appactor.android.models.AppActorCustomerInfo
 import com.appactor.android.models.AppActorExperiment
 import com.appactor.android.models.AppActorExperimentAssignment
+import com.appactor.android.models.AppActorIntegrationConsentDecision
+import com.appactor.android.models.AppActorIntegrationConsentPurpose
+import com.appactor.android.models.AppActorIntegrationEnvironment
+import com.appactor.android.models.AppActorIntegrationIdentifier
 import com.appactor.android.models.AppActorLogLevel
 import com.appactor.android.models.AppActorOffering
 import com.appactor.android.models.AppActorOfferings
@@ -141,8 +145,11 @@ class PluginRequestRouterTests {
         assertFalse(methods.contains("set_ad_consent"))
         assertFalse(methods.contains("collect_iab_tcf_consent"))
         assertFalse(methods.contains("collect_attribution_from_url"))
-        assertFalse(methods.contains("collect_device_identifiers"))
-        assertFalse(methods.contains("set_integration_identifier"))
+        assertTrue(methods.contains("collect_device_identifiers"))
+        assertTrue(methods.contains("set_integration_identifier"))
+        assertTrue(methods.contains("set_integration_identifiers"))
+        assertTrue(methods.contains("clear_integration_identifier"))
+        assertTrue(methods.contains("set_integration_consent"))
         assertFalse(methods.contains("update_attribution"))
         assertFalse(methods.contains("set_media_source"))
         assertFalse(methods.contains("set_campaign"))
@@ -565,6 +572,11 @@ class PluginRequestRouterTests {
             coEvery { AppActor.setEmail(null) } returns Unit
             coEvery { AppActor.setDisplayName(null) } returns Unit
             coEvery { AppActor.setPhoneNumber(null) } returns Unit
+            coEvery { AppActor.setIntegrationConsent(any(), any()) } returns Unit
+            coEvery { AppActor.setIntegrationIdentifier(any(), any()) } returns Unit
+            coEvery { AppActor.setIntegrationIdentifiers(any()) } returns Unit
+            coEvery { AppActor.clearIntegrationIdentifier(any()) } returns Unit
+            coEvery { AppActor.collectDeviceIdentifiers() } returns Unit
             for (group in listOf("calls", "errors")) {
                 for (entry in contract.getValue(group).jsonArray) {
                     val call = entry.jsonObject
@@ -580,6 +592,22 @@ class PluginRequestRouterTests {
             coVerify(exactly = 1) { AppActor.setEmail(null) }
             coVerify(exactly = 1) { AppActor.setDisplayName(null) }
             coVerify(exactly = 1) { AppActor.setPhoneNumber(null) }
+            coVerify(exactly = 1) {
+                AppActor.setIntegrationConsent(
+                    AppActorIntegrationConsentPurpose.Attribution,
+                    AppActorIntegrationConsentDecision.Granted,
+                )
+            }
+            coVerify(exactly = 1) {
+                AppActor.setIntegrationIdentifier(AppActorIntegrationIdentifier.AppsFlyerId, "af123")
+            }
+            coVerify(exactly = 1) {
+                AppActor.setIntegrationIdentifiers(mapOf(AppActorIntegrationIdentifier.AppsFlyerId to "af123"))
+            }
+            coVerify(exactly = 1) {
+                AppActor.clearIntegrationIdentifier(AppActorIntegrationIdentifier.AppsFlyerId)
+            }
+            coVerify(exactly = 1) { AppActor.collectDeviceIdentifiers() }
         } finally {
             unmockkObject(AppActor)
         }
@@ -692,8 +720,6 @@ class PluginRequestRouterTests {
             "set_ad_consent",
             "collect_iab_tcf_consent",
             "collect_attribution_from_url",
-            "collect_device_identifiers",
-            "set_integration_identifier",
             "update_attribution",
             "set_media_source",
             "set_campaign",
@@ -704,6 +730,94 @@ class PluginRequestRouterTests {
         ).forEach { method ->
             val result = PluginRequestRouter.route(method, """{}""")
             assertEquals(method, PluginError.UNKNOWN_METHOD, (result as PluginResult.Error).error.code)
+        }
+    }
+
+    @Test
+    fun `configure forwards integration_environment and rejects invalid values`() = runBlocking {
+        mockkObject(AppActor)
+        try {
+            coEvery {
+                AppActor.configure(any(), any(), any(), any(), any())
+            } returns Unit
+
+            val valid = PluginRequestRouter.route(
+                "configure",
+                """{"api_key":"pk_test_123","options":{"integration_environment":"sandbox"}}""",
+            )
+            assertTrue(valid is PluginResult.Success)
+            coVerify(exactly = 1) {
+                AppActor.configure(any(), "pk_test_123", null, any(), AppActorIntegrationEnvironment.Sandbox)
+            }
+
+            val invalid = PluginRequestRouter.route(
+                "configure",
+                """{"api_key":"pk_test_123","options":{"integration_environment":"staging"}}""",
+            )
+            assertEquals(PluginError.DECODING_FAILED, (invalid as PluginResult.Error).error.code)
+
+            val nonString = PluginRequestRouter.route(
+                "configure",
+                """{"api_key":"pk_test_123","options":{"integration_environment":123}}""",
+            )
+            assertEquals(PluginError.DECODING_FAILED, (nonString as PluginResult.Error).error.code)
+        } finally {
+            unmockkObject(AppActor)
+        }
+    }
+
+    @Test
+    fun `integration bridge rejects unknown device-only and server-only keys`() = runBlocking {
+        listOf("idfa", "idfv", "gps_adid", "meta_external_id", "unknown_key").forEach { key ->
+            val setOne = PluginRequestRouter.route(
+                "set_integration_identifier",
+                """{"identifier":"$key","value":"abc"}""",
+            )
+            assertEquals("set:$key", PluginError.DECODING_FAILED, (setOne as PluginResult.Error).error.code)
+
+            val setMany = PluginRequestRouter.route(
+                "set_integration_identifiers",
+                """{"identifiers":{"$key":"abc"}}""",
+            )
+            assertEquals("setMany:$key", PluginError.DECODING_FAILED, (setMany as PluginResult.Error).error.code)
+
+            val clearOne = PluginRequestRouter.route(
+                "clear_integration_identifier",
+                """{"identifier":"$key"}""",
+            )
+            assertEquals("clear:$key", PluginError.DECODING_FAILED, (clearOne as PluginResult.Error).error.code)
+        }
+
+        val badConsent = PluginRequestRouter.route(
+            "set_integration_consent",
+            """{"purpose":"attribution","decision":"unknown"}""",
+        )
+        assertEquals(PluginError.DECODING_FAILED, (badConsent as PluginResult.Error).error.code)
+    }
+
+    @Test
+    fun `integration backend conflicts map to 2007 while local validation stays 2003`() = runBlocking {
+        mockkObject(AppActor)
+        try {
+            coEvery {
+                AppActor.setIntegrationIdentifier(AppActorIntegrationIdentifier.AppsFlyerId, "af_1")
+            } throws AppActorError.Server("Integration command rejected (consent_denied) for 'appsflyer_id'.")
+            val backendResult = PluginRequestRouter.route(
+                "set_integration_identifier",
+                """{"identifier":"appsflyer_id","value":"af_1"}""",
+            )
+            assertEquals(PluginError.SDK_SERVER, (backendResult as PluginResult.Error).error.code)
+
+            coEvery {
+                AppActor.setIntegrationIdentifier(AppActorIntegrationIdentifier.AppsFlyerId, "af_2")
+            } throws AppActorError.InvalidConfiguration("Integration consent for 'attribution' is 'unknown'.")
+            val localResult = PluginRequestRouter.route(
+                "set_integration_identifier",
+                """{"identifier":"appsflyer_id","value":"af_2"}""",
+            )
+            assertEquals(PluginError.SDK_VALIDATION, (localResult as PluginResult.Error).error.code)
+        } finally {
+            unmockkObject(AppActor)
         }
     }
 

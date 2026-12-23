@@ -44,6 +44,11 @@ internal object PluginRequestRouter {
             SetEmailRequest,
             SetDisplayNameRequest,
             SetPhoneNumberRequest,
+            SetIntegrationConsentRequest,
+            SetIntegrationIdentifierRequest,
+            SetIntegrationIdentifiersRequest,
+            ClearIntegrationIdentifierRequest,
+            CollectDeviceIdentifiersRequest,
         )
         defaults.forEach { registry[it.method] = it }
     }

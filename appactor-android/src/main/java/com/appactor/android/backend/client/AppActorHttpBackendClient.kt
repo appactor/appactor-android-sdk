@@ -18,6 +18,13 @@ import com.appactor.android.backend.dto.AppActorGoogleRestoreRequestDTO
 import com.appactor.android.backend.dto.AppActorGoogleRestoreResponseDTO
 import com.appactor.android.backend.dto.AppActorGoogleSyncRequestDTO
 import com.appactor.android.backend.dto.AppActorGoogleSyncResponseDTO
+import com.appactor.android.backend.dto.APPACTOR_INSTALL_PROOF_HEADER
+import com.appactor.android.backend.dto.AppActorIntegrationContextRequestDTO
+import com.appactor.android.backend.dto.AppActorIntegrationContextResponseEnvelopeDTO
+import com.appactor.android.backend.dto.AppActorIntegrationContextStateEnvelopeDTO
+import com.appactor.android.backend.dto.AppActorIntegrationSessionEnvelopeDTO
+import com.appactor.android.backend.dto.AppActorIntegrationSessionRequestDTO
+import com.appactor.android.backend.dto.AppActorLogoutRequestDTO
 import com.appactor.android.backend.dto.AppActorIdentifyRequestDTO
 import com.appactor.android.backend.dto.AppActorLoginRequestDTO
 import com.appactor.android.backend.dto.AppActorLoginResponseDTO
@@ -307,6 +314,82 @@ internal class AppActorHttpBackendClient(
         return executeRetryable(builder.build())
     }
 
+    override suspend fun createIntegrationSession(
+        appUserId: String,
+        request: AppActorIntegrationSessionRequestDTO,
+    ): AppActorBackendHttpResponse<AppActorIntegrationSessionEnvelopeDTO> {
+        val httpRequest = buildJsonRequest(
+            url = buildAppActorUrl(
+                configuration.baseUrl,
+                "v1",
+                "payment",
+                "users",
+                appUserId,
+                "integration-context",
+                "sessions",
+            ),
+            method = "POST",
+            body = request,
+        )
+        return executeSingleAttempt(httpRequest)
+    }
+
+    override suspend fun getIntegrationContext(
+        appUserId: String,
+        installId: String,
+        installProof: String,
+    ): AppActorBackendHttpResponse<AppActorIntegrationContextStateEnvelopeDTO> {
+        val url = buildAppActorUrl(
+            baseUrl = configuration.baseUrl,
+            pathSegments = arrayOf("v1", "payment", "users", appUserId, "integration-context"),
+            queryParameters = listOf("installId" to installId),
+        )
+        val httpRequest = buildGetRequest(url = url).newBuilder()
+            .header(APPACTOR_INSTALL_PROOF_HEADER, installProof)
+            .build()
+        return executeSingleAttempt(httpRequest)
+    }
+
+    override suspend fun postIntegrationContext(
+        appUserId: String,
+        installProof: String,
+        request: AppActorIntegrationContextRequestDTO,
+    ): AppActorBackendHttpResponse<AppActorIntegrationContextResponseEnvelopeDTO> {
+        val url = buildAppActorUrl(
+            configuration.baseUrl,
+            "v1",
+            "payment",
+            "users",
+            appUserId,
+            "integration-context",
+        )
+        val httpRequest = buildJsonRequest(
+            url = url,
+            method = "POST",
+            body = request,
+            extraHeaders = listOf(APPACTOR_INSTALL_PROOF_HEADER to installProof),
+        )
+        return executeSingleAttempt(httpRequest)
+    }
+
+    override suspend fun logout(
+        request: AppActorLogoutRequestDTO,
+        installProof: String?,
+    ): AppActorBackendHttpResponse<Unit> {
+        val extraHeaders = if (installProof != null) {
+            listOf(APPACTOR_INSTALL_PROOF_HEADER to installProof)
+        } else {
+            emptyList()
+        }
+        val httpRequest = buildJsonRequest(
+            url = buildAppActorUrl(configuration.baseUrl, "v1", "payment", "logout"),
+            method = "POST",
+            body = request,
+            extraHeaders = extraHeaders,
+        )
+        return executeSingleAttempt(httpRequest)
+    }
+
     override suspend fun postGoogleReceipt(
         request: AppActorGoogleReceiptRequestDTO,
     ): AppActorBackendHttpResponse<AppActorGoogleReceiptResponseDTO> {
@@ -357,6 +440,7 @@ internal class AppActorHttpBackendClient(
         method: String,
         body: T,
         experimentStickyToken: String? = null,
+        extraHeaders: List<Pair<String, String>> = emptyList(),
     ): Request {
         val jsonBody = AppActorBackendJson.instance.encodeToString(body)
         val path = extractPath(url)
@@ -369,6 +453,9 @@ internal class AppActorHttpBackendClient(
             .header("Accept", "application/json")
             .header("Content-Type", "application/json")
 
+        extraHeaders.forEach { (name, value) ->
+            builder.header(name, value)
+        }
         applyExperimentStickyHeader(builder, experimentStickyToken)
         AppActorAuthHeaderProvider.apply(builder, configuration, path)
         return builder.build()
@@ -907,7 +994,9 @@ internal class AppActorHttpBackendClient(
         statusCode == 409 && this?.error?.message?.contains(message, ignoreCase = true) == true
 
     private fun RawBackendResponse.isReplayedNonce(): Boolean =
-        statusCode == 409 && parseErrorEnvelope(rawBody).isConflict(statusCode, "nonce has already been used")
+        signatureVerified &&
+            statusCode == 409 &&
+            parseErrorEnvelope(rawBody).isConflict(statusCode, "nonce has already been used")
 
     private fun extractBodyStickyToken(decoded: Any?): String? {
         return when (decoded) {
@@ -970,4 +1059,8 @@ private data class RawBackendResponse(
     val remoteConfigRequiresUserContext: Boolean?,
     val experimentStickyToken: String?,
     val experimentStickyAction: AppActorExperimentStickyAction?,
-)
+) {
+    override fun toString(): String {
+        return "RawBackendResponse(statusCode=$statusCode, requestId=$requestId, signatureVerified=$signatureVerified, rawBody=<redacted>)"
+    }
+}

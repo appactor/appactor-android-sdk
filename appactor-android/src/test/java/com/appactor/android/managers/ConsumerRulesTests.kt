@@ -20,11 +20,16 @@ class ConsumerRulesTests {
     }
 
     @Test
-    fun noPlayDeviceIdentifierKeepRulesRemain() {
+    fun onlyNarrowAdvertisingIdClientKeepRulesArePresent() {
         val rules = File("consumer-rules.pro").readLines().map { it.trim() }
             .filter { it.isNotEmpty() && !it.startsWith("#") }
-        assertFalse(rules.any { "com.google.android.gms." in it })
         assertFalse(rules.any { "PlayDeviceIdentifiers" in it })
+        assertFalse(rules.any { "com.google.android.gms.**" in it })
+        assertTrue(rules.any { it == "-keep class com.google.android.gms.ads.identifier.AdvertisingIdClient {" })
+        assertTrue(rules.any { it == "public static *** getAdvertisingIdInfo(android.content.Context);" })
+        assertTrue(rules.any { it == "-keep class com.google.android.gms.ads.identifier.AdvertisingIdClient\$Info {" })
+        assertTrue(rules.any { it == "public java.lang.String getId();" })
+        assertTrue(rules.any { it == "public boolean isLimitAdTrackingEnabled();" })
     }
 
     @Test

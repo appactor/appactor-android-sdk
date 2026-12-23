@@ -36,6 +36,7 @@ internal data class AppActorGoogleReceiptRequestDTO(
     val countryCode: String? = null,
     val offeringId: String? = null,
     val packageId: String? = null,
+    val integrationInstallId: String? = null,
 )
 
 @Serializable

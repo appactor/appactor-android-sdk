@@ -11,6 +11,7 @@ internal class AppActorConfiguration(
     val headerMode: HeaderMode = HeaderMode.Bearer,
     val environment: AppActorEnvironment = AppActorEnvironment.Production,
     val options: Options = Options(),
+    val integrationEnvironment: AppActorIntegrationEnvironment? = null,
 ) {
     // Trimmed as the backend trims the key it authenticates and signs responses with: a padded
     // key would log in but fail every salt-signed response, offerings and remote configs included.

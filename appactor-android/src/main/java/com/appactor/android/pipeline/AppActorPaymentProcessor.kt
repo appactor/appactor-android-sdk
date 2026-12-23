@@ -82,6 +82,7 @@ internal class AppActorPaymentProcessor(
     private val backgroundScope: CoroutineScope = appActorBackgroundScope(),
     private val headless: Boolean = false,
     beforeReceipt: suspend (String) -> Unit = {},
+    private val integrationInstallIdProvider: () -> String? = { null },
 ) {
 
     private val purchaseMutex = Mutex()
@@ -1232,6 +1233,7 @@ internal class AppActorPaymentProcessor(
             lastError = null,
             offeringId = offeringId,
             packageId = packageId,
+            integrationInstallId = integrationInstallIdProvider(),
         )
     }
 

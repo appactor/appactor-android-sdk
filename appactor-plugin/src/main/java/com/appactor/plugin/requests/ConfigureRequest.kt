@@ -1,6 +1,7 @@
 package com.appactor.plugin.requests
 
 import com.appactor.android.api.AppActor
+import com.appactor.android.models.AppActorIntegrationEnvironment
 import com.appactor.android.models.AppActorOptions
 import com.appactor.android.models.AppActorPlatformInfo
 import com.appactor.plugin.AppActorPlugin
@@ -18,6 +19,7 @@ internal class ConfigureRequest private constructor(
     private val platformFlavor: String?,
     private val platformVersion: String?,
     private val platformInfo: PlatformInfo?,
+    private val integrationEnvironment: AppActorIntegrationEnvironment?,
 ) : PluginRequest {
 
     override suspend fun execute(): PluginResult {
@@ -26,11 +28,15 @@ internal class ConfigureRequest private constructor(
 
         val parsedLogLevel = (options?.logLevel ?: logLevel)?.let { PluginCoder.parseLogLevel(it) }
         val resolvedPlatformInfo = resolvePlatformInfo()
-        val options = AppActorOptions(
+        val appActorOptions = AppActorOptions(
             logLevel = parsedLogLevel,
             platformInfo = resolvedPlatformInfo,
         )
-        AppActor.configure(context, apiKey, appUserId, options)
+        if (integrationEnvironment != null) {
+            AppActor.configure(context, apiKey, appUserId, appActorOptions, integrationEnvironment)
+        } else {
+            AppActor.configure(context, apiKey, appUserId, appActorOptions)
+        }
         return PluginResult.successVoid
     }
 
@@ -59,6 +65,17 @@ internal class ConfigureRequest private constructor(
             val optionsObject = payload.objectOrNull("options")
             val nestedPlatformInfo = parsePlatformInfo(optionsObject?.objectOrNull("platform_info", "platformInfo"))
             val legacyPlatformInfo = parsePlatformInfo(payload.objectOrNull("platform_info", "platformInfo"))
+            val integrationEnvElement = optionsObject?.get("integration_environment")
+                ?: optionsObject?.get("integrationEnvironment")
+            val parsedIntegrationEnv = if (integrationEnvElement == null || integrationEnvElement is kotlinx.serialization.json.JsonNull) {
+                null
+            } else {
+                val primitive = integrationEnvElement as? JsonPrimitive
+                    ?: throw IllegalArgumentException("integration_environment must be a string.")
+                require(primitive.isString) { "integration_environment must be a string." }
+                AppActorIntegrationEnvironment.fromWireValue(primitive.content)
+                    ?: throw IllegalArgumentException("Invalid integration_environment: '${primitive.content}'.")
+            }
             return ConfigureRequest(
                 apiKey = payload.requiredString("api_key", "apiKey"),
                 appUserId = payload.stringOrNull("app_user_id", "appUserId"),
@@ -70,6 +87,7 @@ internal class ConfigureRequest private constructor(
                 platformFlavor = payload.stringOrNull("platform_flavor", "platformFlavor"),
                 platformVersion = payload.stringOrNull("platform_version", "platformVersion"),
                 platformInfo = legacyPlatformInfo,
+                integrationEnvironment = parsedIntegrationEnv,
             )
         }
 

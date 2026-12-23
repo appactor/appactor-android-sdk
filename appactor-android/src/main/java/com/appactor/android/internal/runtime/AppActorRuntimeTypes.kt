@@ -13,6 +13,7 @@ import com.appactor.android.internal.logging.AppActorLogger
 import com.appactor.android.managers.AppActorCustomerManager
 import com.appactor.android.managers.AppActorAttributesManager
 import com.appactor.android.managers.AppActorExperimentManager
+import com.appactor.android.managers.AppActorIntegrationContextManager
 import com.appactor.android.managers.AppActorOfferingsManager
 import com.appactor.android.managers.AppActorRemoteConfigManager
 import com.appactor.android.models.AppActorConfiguration
@@ -58,6 +59,7 @@ internal data class AppActorRuntimeState(
     val offeringsManager: AppActorOfferingsManager,
     val customerManager: AppActorCustomerManager,
     val attributesManager: AppActorAttributesManager,
+    val integrationContextManager: AppActorIntegrationContextManager,
     val paymentProcessor: AppActorPaymentProcessor,
     val scope: CoroutineScope,
     val bootstrapCompletionJob: kotlinx.coroutines.Job? = null,
