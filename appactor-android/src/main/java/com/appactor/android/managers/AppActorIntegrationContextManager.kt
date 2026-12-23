@@ -1,0 +1,1110 @@
+package com.appactor.android.managers
+
+import com.appactor.android.backend.client.AppActorBackendClient
+import com.appactor.android.backend.client.AppActorBackendException
+import com.appactor.android.backend.dto.AppActorIntegrationConsentSnapshotDTO
+import com.appactor.android.backend.dto.AppActorIntegrationContextCommandDTO
+import com.appactor.android.backend.dto.AppActorIntegrationContextItemResultDTO
+import com.appactor.android.backend.dto.AppActorIntegrationContextRequestDTO
+import com.appactor.android.backend.dto.AppActorIntegrationContextStateDTO
+import com.appactor.android.backend.dto.AppActorIntegrationSessionRequestDTO
+import com.appactor.android.backend.dto.AppActorLogoutRequestDTO
+import com.appactor.android.internal.logging.AppActorLogger
+import com.appactor.android.internal.runtime.throwIfCancellation
+import com.appactor.android.models.AppActorError
+import com.appactor.android.models.AppActorIntegrationConsentDecision
+import com.appactor.android.models.AppActorIntegrationConsentPurpose
+import com.appactor.android.models.AppActorIntegrationEnvironment
+import com.appactor.android.models.AppActorIntegrationIdentifier
+import com.appactor.android.models.AppActorIntegrationIdentifierScope
+import com.appactor.android.models.AppActorIntegrationValidation
+import com.appactor.android.models.AppActorIso8601
+import com.appactor.android.storage.AppActorIntegrationConsentRecord
+import com.appactor.android.storage.AppActorIntegrationContextMetadata
+import com.appactor.android.storage.AppActorIntegrationContextStore
+import com.appactor.android.storage.AppActorIntegrationIdentifierVersionRecord
+import com.appactor.android.storage.AppActorIntegrationNarrowingSessionMetadata
+import com.appactor.android.storage.AppActorPendingIntegrationCommand
+import com.appactor.android.storage.isAnonymousAppUserId
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
+import kotlin.math.min
+import kotlin.random.Random
+
+internal class AppActorIntegrationContextManager(
+    private val backendClient: AppActorBackendClient,
+    private val store: AppActorIntegrationContextStore,
+    private val environment: AppActorIntegrationEnvironment,
+    private val deviceIdentifierCollector: AppActorDeviceIdentifierCollector,
+    private val delayMs: suspend (Long) -> Unit = { delay(it) },
+    private val jitterMillis: (Long) -> Long = { max -> if (max <= 0L) 0L else Random.nextLong(0L, max) },
+    private val nowProvider: () -> Date = { Date() },
+) {
+    private val mutex = Mutex()
+
+    @Volatile
+    private var wiped: Boolean = false
+
+    val cachedInstallId: String?
+        get() = if (wiped) null else store.cachedInstallId
+
+    internal data class LogoutDispatch(
+        val appUserId: String,
+        val installId: String,
+        val sessionId: String,
+        val installProof: String,
+        val keepNarrowingRecord: Boolean,
+    )
+
+    private data class ActiveSession(
+        val appUserId: String,
+        val installId: String,
+        val sessionId: String,
+        val environment: String,
+        val installProof: String,
+    )
+
+    suspend fun setConsent(
+        appUserId: String,
+        purpose: AppActorIntegrationConsentPurpose,
+        decision: AppActorIntegrationConsentDecision,
+        isIdentityCurrent: () -> Boolean,
+    ) = mutex.withLock {
+        ensureActive(isIdentityCurrent)
+        var meta = store.loadMetadata()
+
+        // Local denial takes effect immediately so queued/future writes for this purpose are blocked.
+        if (decision == AppActorIntegrationConsentDecision.Denied) {
+            meta = meta.copy(localDeniedPurposes = meta.localDeniedPurposes + purpose.wireValue)
+            store.saveMetadata(meta)
+            val filteredQueue = store.loadPendingQueue().filterNot { cmd ->
+                cmd.kind == KIND_SET_IDENTIFIER &&
+                    cmd.appUserId == appUserId &&
+                    identifierPurposeForKey(cmd.key) == purpose
+            }
+            store.savePendingQueue(filteredQueue)
+        }
+
+        // Narrowing path: reuse logout-revoked proof only for denied consent on that exact user.
+        if (decision == AppActorIntegrationConsentDecision.Denied &&
+            !hasActiveSessionFor(meta, appUserId) &&
+            meta.narrowingSession?.appUserId == appUserId
+        ) {
+            val narrowing = meta.narrowingSession!!
+            val proof = store.loadNarrowingProof()
+            if (proof != null) {
+                val cmd = AppActorPendingIntegrationCommand(
+                    operationId = newOperationId(),
+                    kind = KIND_SET_CONSENT,
+                    appUserId = appUserId,
+                    installId = narrowing.installId,
+                    environment = environment.wireValue,
+                    purpose = purpose.wireValue,
+                    decision = decision.wireValue,
+                    policyVersion = AppActorIntegrationValidation.POLICY_VERSION,
+                    expectedVersion = meta.consents[purpose.wireValue]?.version ?: 0,
+                )
+                enqueueNarrowingCommand(cmd)
+                sendBatch(
+                    appUserId = appUserId,
+                    installId = narrowing.installId,
+                    installProof = proof,
+                    commands = listOf(cmd),
+                    narrowing = true,
+                    isIdentityCurrent = isIdentityCurrent,
+                )
+                return@withLock
+            }
+        }
+
+        val session = ensureSessionAndSeededLocked(appUserId, isIdentityCurrent)
+        meta = store.loadMetadata()
+        val expectedVersion = meta.consents[purpose.wireValue]?.version ?: 0
+        val cmd = AppActorPendingIntegrationCommand(
+            operationId = newOperationId(),
+            kind = KIND_SET_CONSENT,
+            appUserId = appUserId,
+            installId = session.installId,
+            environment = session.environment,
+            purpose = purpose.wireValue,
+            decision = decision.wireValue,
+            policyVersion = AppActorIntegrationValidation.POLICY_VERSION,
+            expectedVersion = expectedVersion,
+        )
+        enqueuePendingReplacing(cmd) { existing ->
+            existing.appUserId == appUserId &&
+                existing.kind == KIND_SET_CONSENT &&
+                existing.purpose == purpose.wireValue
+        }
+        sendBatch(
+            appUserId = appUserId,
+            installId = session.installId,
+            installProof = session.installProof,
+            commands = listOf(cmd),
+            narrowing = false,
+            isIdentityCurrent = isIdentityCurrent,
+        )
+    }
+
+    suspend fun setIdentifier(
+        appUserId: String,
+        identifier: AppActorIntegrationIdentifier,
+        value: String,
+        isIdentityCurrent: () -> Boolean,
+    ) {
+        setIdentifiers(
+            appUserId = appUserId,
+            identifiers = mapOf(identifier to value),
+            isIdentityCurrent = isIdentityCurrent,
+        )
+    }
+
+    suspend fun setIdentifiers(
+        appUserId: String,
+        identifiers: Map<AppActorIntegrationIdentifier, String>,
+        isIdentityCurrent: () -> Boolean,
+    ) {
+        // Validate everything upfront before touching storage, sessions, or network.
+        val validated = AppActorIntegrationValidation.validateIdentifierMap(identifiers)
+        mutex.withLock {
+            ensureActive(isIdentityCurrent)
+            val session = ensureSessionAndSeededLocked(appUserId, isIdentityCurrent)
+            var meta = store.loadMetadata()
+
+            val commands = mutableListOf<AppActorPendingIntegrationCommand>()
+            for ((identifier, value) in validated) {
+                val consent = requireGrantedConsent(meta, identifier.purpose, identifier.wireValue)
+                val seq = nextClientSeq(meta)
+                meta = meta.copy(nextClientSeq = seq)
+                val scopeKind = identifier.scopeKind
+                val scopeId = if (scopeKind == AppActorIntegrationIdentifierScope.Install) session.installId else null
+                val expectedServerVersion = if (scopeKind == AppActorIntegrationIdentifierScope.User) {
+                    meta.identifierVersions[versionKey(scopeKind.wireValue, identifier.wireValue)]
+                        ?.serverVersion
+                        ?.takeIf { it > 0 }
+                } else {
+                    null
+                }
+                commands += AppActorPendingIntegrationCommand(
+                    operationId = newOperationId(),
+                    kind = KIND_SET_IDENTIFIER,
+                    appUserId = appUserId,
+                    installId = session.installId,
+                    environment = session.environment,
+                    scopeKind = scopeKind.wireValue,
+                    scopeId = scopeId,
+                    key = identifier.wireValue,
+                    value = value,
+                    clientSeq = seq,
+                    expectedServerVersion = expectedServerVersion,
+                    expectedConsentVersion = consent.version,
+                    observedAt = AppActorIso8601.format(nowProvider()),
+                )
+            }
+            store.saveMetadata(meta)
+            val pending = store.loadPendingQueue().filterNot { existing ->
+                commands.any { incoming ->
+                    existing.appUserId == incoming.appUserId &&
+                        existing.scopeKind == incoming.scopeKind &&
+                        existing.key == incoming.key &&
+                        existing.kind == KIND_SET_IDENTIFIER
+                }
+            } + commands
+            store.savePendingQueue(pending)
+
+            for (chunk in commands.chunked(AppActorIntegrationValidation.MAX_COMMANDS_PER_BATCH)) {
+                sendBatch(
+                    appUserId = appUserId,
+                    installId = session.installId,
+                    installProof = session.installProof,
+                    commands = chunk,
+                    narrowing = false,
+                    isIdentityCurrent = isIdentityCurrent,
+                )
+            }
+        }
+    }
+
+    suspend fun clearIdentifier(
+        appUserId: String,
+        identifier: AppActorIntegrationIdentifier,
+        isIdentityCurrent: () -> Boolean,
+    ) = mutex.withLock {
+        ensureActive(isIdentityCurrent)
+        var meta = store.loadMetadata()
+
+        // Use narrowing proof directly when the user has a logout-revoked narrowing session and no active session.
+        if (!hasActiveSessionFor(meta, appUserId) && meta.narrowingSession?.appUserId == appUserId) {
+            val narrowing = meta.narrowingSession!!
+            val proof = store.loadNarrowingProof()
+            if (proof != null) {
+                val seq = nextClientSeq(meta)
+                meta = meta.copy(nextClientSeq = seq)
+                store.saveMetadata(meta)
+                val scopeKind = identifier.scopeKind
+                val cmd = AppActorPendingIntegrationCommand(
+                    operationId = newOperationId(),
+                    kind = KIND_CLEAR_IDENTIFIER,
+                    appUserId = appUserId,
+                    installId = narrowing.installId,
+                    environment = environment.wireValue,
+                    scopeKind = scopeKind.wireValue,
+                    scopeId = if (scopeKind == AppActorIntegrationIdentifierScope.Install) narrowing.installId else null,
+                    key = identifier.wireValue,
+                    clientSeq = seq,
+                    observedAt = AppActorIso8601.format(nowProvider()),
+                )
+                enqueueNarrowingCommand(cmd)
+                sendBatch(
+                    appUserId = appUserId,
+                    installId = narrowing.installId,
+                    installProof = proof,
+                    commands = listOf(cmd),
+                    narrowing = true,
+                    isIdentityCurrent = isIdentityCurrent,
+                )
+                return@withLock
+            }
+        }
+
+        val session = ensureSessionAndSeededLocked(appUserId, isIdentityCurrent)
+        meta = store.loadMetadata()
+        val seq = nextClientSeq(meta)
+        meta = meta.copy(nextClientSeq = seq)
+        store.saveMetadata(meta)
+
+        val scopeKind = identifier.scopeKind
+        val cmd = AppActorPendingIntegrationCommand(
+            operationId = newOperationId(),
+            kind = KIND_CLEAR_IDENTIFIER,
+            appUserId = appUserId,
+            installId = session.installId,
+            environment = session.environment,
+            scopeKind = scopeKind.wireValue,
+            scopeId = if (scopeKind == AppActorIntegrationIdentifierScope.Install) session.installId else null,
+            key = identifier.wireValue,
+            clientSeq = seq,
+            observedAt = AppActorIso8601.format(nowProvider()),
+        )
+        enqueuePendingReplacing(cmd) { existing ->
+            existing.appUserId == appUserId &&
+                existing.scopeKind == cmd.scopeKind &&
+                existing.key == cmd.key
+        }
+        sendBatch(
+            appUserId = appUserId,
+            installId = session.installId,
+            installProof = session.installProof,
+            commands = listOf(cmd),
+            narrowing = false,
+            isIdentityCurrent = isIdentityCurrent,
+        )
+    }
+
+    suspend fun collectDeviceIdentifiers(
+        appUserId: String,
+        isIdentityCurrent: () -> Boolean,
+    ) {
+        val hasConsent = mutex.withLock {
+            if (wiped || !isIdentityCurrent()) return
+            hasVerifiedAdvertisingConsent(store.loadMetadata(), appUserId)
+        }
+        if (!hasConsent) {
+            return
+        }
+        deviceIdentifierCollector.collectAndSubmit(
+            hasGrantedAdvertisingConsent = { true },
+            submitGpsAdid = { adid ->
+                mutex.withLock {
+                    if (wiped || !isIdentityCurrent()) return@withLock
+                    var meta = store.loadMetadata()
+                    if (!hasVerifiedAdvertisingConsent(meta, appUserId)) return@withLock
+                    val proof = store.loadActiveProof() ?: return@withLock
+                    val sessionId = meta.sessionId ?: return@withLock
+                    val installId = store.cachedInstallId ?: return@withLock
+                    if (meta.sessionAppUserId != appUserId || meta.sessionEnvironment != environment.wireValue) {
+                        return@withLock
+                    }
+                    val consent = meta.consents[AppActorIntegrationConsentPurpose.Advertising.wireValue]
+                        ?.takeIf { it.decision == DECISION_GRANTED }
+                        ?: return@withLock
+                    val seq = nextClientSeq(meta)
+                    meta = meta.copy(nextClientSeq = seq)
+                    store.saveMetadata(meta)
+                    val cmd = AppActorPendingIntegrationCommand(
+                        operationId = newOperationId(),
+                        kind = KIND_SET_IDENTIFIER,
+                        appUserId = appUserId,
+                        installId = installId,
+                        environment = environment.wireValue,
+                        scopeKind = AppActorIntegrationIdentifierScope.Install.wireValue,
+                        scopeId = installId,
+                        key = AppActorIntegrationValidation.GPS_ADID_KEY,
+                        value = adid,
+                        clientSeq = seq,
+                        expectedConsentVersion = consent.version,
+                        observedAt = AppActorIso8601.format(nowProvider()),
+                    )
+                    enqueuePendingReplacing(cmd) { existing ->
+                        existing.appUserId == appUserId &&
+                            existing.scopeKind == cmd.scopeKind &&
+                            existing.key == cmd.key
+                    }
+                    // Keep session reference honest in case of concurrent mutation.
+                    check(sessionId.isNotEmpty())
+                    sendBatch(
+                        appUserId = appUserId,
+                        installId = installId,
+                        installProof = proof,
+                        commands = listOf(cmd),
+                        narrowing = false,
+                        isIdentityCurrent = isIdentityCurrent,
+                    )
+                }
+            },
+        )
+    }
+
+    suspend fun onLogInTransition(
+        previousAppUserId: String,
+        newAppUserId: String,
+    ) = mutex.withLock {
+        if (wiped) return@withLock
+        val meta = store.loadMetadata()
+        val isPromotion = isAnonymousAppUserId(previousAppUserId)
+        val userChanged = previousAppUserId != newAppUserId
+        if (!isPromotion && !userChanged) return@withLock
+        if (meta.sessionId != null || meta.consents.isNotEmpty() || store.loadActiveProof() != null) {
+            clearActiveSessionLocked(meta, dropPendingForUser = previousAppUserId)
+        }
+    }
+
+    suspend fun beginLogOut(appUserId: String): LogoutDispatch? = mutex.withLock {
+        if (wiped) return@withLock null
+        val meta = store.loadMetadata()
+        val sessionId = meta.sessionId
+        val sessionUser = meta.sessionAppUserId
+        val installId = store.cachedInstallId
+        val proof = store.loadActiveProof()
+        if (sessionId == null || sessionUser != appUserId || installId == null || proof == null) {
+            return@withLock null
+        }
+
+        val pendingQueue = store.loadPendingQueue()
+        val narrowingCommands = pendingQueue.filter { it.appUserId == appUserId && it.isNarrowingEligible }
+        val remainingQueue = pendingQueue.filterNot { it.appUserId == appUserId }
+        store.savePendingQueue(remainingQueue)
+
+        val keepNarrowing = narrowingCommands.isNotEmpty()
+        val nextMetadata = meta.copy(
+            sessionId = null,
+            sessionAppUserId = null,
+            sessionEnvironment = null,
+            contextSeeded = false,
+            consents = emptyMap(),
+            localDeniedPurposes = emptySet(),
+            identifierVersions = emptyMap(),
+            narrowingSession = if (keepNarrowing) {
+                AppActorIntegrationNarrowingSessionMetadata(
+                    appUserId = appUserId,
+                    installId = installId,
+                    sessionId = sessionId,
+                )
+            } else {
+                null
+            },
+        )
+        store.saveActiveProof(null)
+        if (keepNarrowing) {
+            store.saveNarrowingProof(proof)
+            store.saveNarrowingQueue(narrowingCommands)
+        } else {
+            store.saveNarrowingProof(null)
+            store.saveNarrowingQueue(emptyList())
+        }
+        store.saveMetadata(nextMetadata)
+
+        LogoutDispatch(
+            appUserId = appUserId,
+            installId = installId,
+            sessionId = sessionId,
+            installProof = proof,
+            keepNarrowingRecord = keepNarrowing,
+        )
+    }
+
+    suspend fun sendLogoutIfNeeded(dispatch: LogoutDispatch?) {
+        if (dispatch == null || wiped) return
+        try {
+            backendClient.logout(
+                request = AppActorLogoutRequestDTO(
+                    appUserId = dispatch.appUserId,
+                    installId = dispatch.installId,
+                    sessionId = dispatch.sessionId,
+                ),
+                installProof = dispatch.installProof,
+            )
+        } catch (throwable: Throwable) {
+            throwIfCancellation(throwable)
+            AppActorLogger.warn("Integration session logout request failed; local logout continues.")
+        }
+    }
+
+    suspend fun wipe() = mutex.withLock {
+        wiped = true
+        store.wipe()
+    }
+
+    private suspend fun ensureSessionAndSeededLocked(
+        appUserId: String,
+        isIdentityCurrent: () -> Boolean,
+    ): ActiveSession {
+        ensureActive(isIdentityCurrent)
+        var meta = store.loadMetadata()
+        val installId = store.ensureInstallId()
+        val existingProof = store.loadActiveProof()
+        if (meta.sessionId != null &&
+            meta.sessionAppUserId == appUserId &&
+            meta.sessionEnvironment == environment.wireValue &&
+            existingProof != null
+        ) {
+            val active = ActiveSession(
+                appUserId = appUserId,
+                installId = installId,
+                sessionId = meta.sessionId!!,
+                environment = meta.sessionEnvironment!!,
+                installProof = existingProof,
+            )
+            if (!meta.contextSeeded) {
+                seedContextLocked(active, isIdentityCurrent)
+            }
+            return active
+        }
+
+        // Invalidate any stale session belonging to a different user or environment.
+        if (meta.sessionId != null || existingProof != null) {
+            clearActiveSessionLocked(meta, dropPendingForUser = meta.sessionAppUserId)
+            meta = store.loadMetadata()
+        }
+
+        val sessionData = createSessionWithRetries(appUserId, installId, meta, isIdentityCurrent)
+        ensureActive(isIdentityCurrent)
+        meta = store.loadMetadata()
+        store.saveActiveProof(sessionData.installProof)
+        store.saveMetadata(
+            meta.copy(
+                sessionId = sessionData.sessionId,
+                sessionAppUserId = appUserId,
+                sessionEnvironment = sessionData.environment,
+                contextSeeded = false,
+                sessionedUserIds = meta.sessionedUserIds + appUserId,
+                consents = emptyMap(),
+                identifierVersions = emptyMap(),
+            ),
+        )
+        val active = ActiveSession(
+            appUserId = appUserId,
+            installId = installId,
+            sessionId = sessionData.sessionId,
+            environment = sessionData.environment,
+            installProof = sessionData.installProof,
+        )
+        seedContextLocked(active, isIdentityCurrent)
+        return active
+    }
+
+    private suspend fun createSessionWithRetries(
+        appUserId: String,
+        installId: String,
+        initialMetadata: AppActorIntegrationContextMetadata,
+        isIdentityCurrent: () -> Boolean,
+    ): com.appactor.android.backend.dto.AppActorIntegrationSessionDataDTO {
+        var conflictRetried = false
+        var anonymousBootstrapRetried = false
+        var busyAttempts = 0
+
+        while (true) {
+            ensureActive(isIdentityCurrent)
+            try {
+                val response = backendClient.createIntegrationSession(
+                    appUserId = appUserId,
+                    request = AppActorIntegrationSessionRequestDTO(
+                        installId = installId,
+                        environment = environment.wireValue,
+                    ),
+                )
+                return response.body?.data
+                    ?: throw AppActorError.Decoding("Empty integration session response.")
+            } catch (http: AppActorBackendException.Http) {
+                when {
+                    http.statusCode == 503 && http.error?.code == CODE_BUSY && busyAttempts < MAX_BUSY_RETRIES -> {
+                        busyAttempts += 1
+                        delayForBusy(http.retryAfterSeconds)
+                    }
+                    http.signatureVerified && http.statusCode == 409 && http.error?.code == CODE_ALIAS_NOT_CANONICAL -> {
+                        throw AppActorError.InvalidConfiguration(
+                            "Canonical appUserId is required before using integration context; complete login first.",
+                        )
+                    }
+                    http.signatureVerified && http.statusCode == 409 && http.error?.code == CODE_CONFLICT && !conflictRetried -> {
+                        conflictRetried = true
+                    }
+                    http.signatureVerified &&
+                        http.statusCode == 404 &&
+                        isAnonymousAppUserId(appUserId) &&
+                        appUserId !in initialMetadata.sessionedUserIds &&
+                        !anonymousBootstrapRetried -> {
+                        anonymousBootstrapRetried = true
+                        // Single ETag-less GET ensures first-time anonymous user exists without empty attribute PATCH.
+                        backendClient.getCustomer(appUserId = appUserId, eTag = null)
+                    }
+                    else -> throw mapBackendError(http)
+                }
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (error: AppActorError) {
+                throw error
+            } catch (throwable: Throwable) {
+                throw mapBackendError(throwable)
+            }
+        }
+    }
+
+    private suspend fun seedContextLocked(
+        session: ActiveSession,
+        isIdentityCurrent: () -> Boolean,
+    ) {
+        val state = fetchContextWithRetries(session, isIdentityCurrent)
+        ensureActive(isIdentityCurrent)
+        applyContextState(state)
+    }
+
+    private suspend fun fetchContextWithRetries(
+        session: ActiveSession,
+        isIdentityCurrent: () -> Boolean,
+    ): AppActorIntegrationContextStateDTO {
+        var busyAttempts = 0
+        while (true) {
+            ensureActive(isIdentityCurrent)
+            try {
+                val response = backendClient.getIntegrationContext(
+                    appUserId = session.appUserId,
+                    installId = session.installId,
+                    installProof = session.installProof,
+                )
+                return response.body?.data
+                    ?: throw AppActorError.Decoding("Empty integration context response.")
+            } catch (http: AppActorBackendException.Http) {
+                if (http.statusCode == 503 && http.error?.code == CODE_BUSY && busyAttempts < MAX_BUSY_RETRIES) {
+                    busyAttempts += 1
+                    delayForBusy(http.retryAfterSeconds)
+                    continue
+                }
+                if (http.signatureVerified && http.statusCode == 403) {
+                    clearActiveSessionLocked(store.loadMetadata(), dropPendingForUser = session.appUserId)
+                }
+                throw mapBackendError(http)
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (error: AppActorError) {
+                throw error
+            } catch (throwable: Throwable) {
+                throw mapBackendError(throwable)
+            }
+        }
+    }
+
+    private suspend fun sendBatch(
+        appUserId: String,
+        installId: String,
+        installProof: String,
+        commands: List<AppActorPendingIntegrationCommand>,
+        narrowing: Boolean,
+        isIdentityCurrent: () -> Boolean,
+    ) {
+        if (commands.isEmpty()) return
+        val request = AppActorIntegrationContextRequestDTO(
+            schemaVersion = 1,
+            installId = installId,
+            commands = commands.map { it.toWireDTO() },
+        )
+        val responseBody = postBatchWithRetries(
+            appUserId = appUserId,
+            installProof = installProof,
+            request = request,
+            narrowing = narrowing,
+            isIdentityCurrent = isIdentityCurrent,
+        )
+
+        ensureActive(isIdentityCurrent)
+        val completedIds = mutableSetOf<String>()
+        var needsConsentRefresh = false
+        var firstError: AppActorError? = null
+        var meta = store.loadMetadata()
+
+        if (!narrowing && responseBody.sessionMode == SESSION_MODE_NARROWING) {
+            val activeSessionId = meta.sessionId
+            if (activeSessionId != null && meta.sessionAppUserId == appUserId) {
+                store.saveActiveProof(null)
+                store.saveNarrowingProof(installProof)
+                val currentPending = store.loadPendingQueue()
+                val remaining = currentPending.filterNot { it.appUserId == appUserId }
+                val moved = currentPending.filter { it.appUserId == appUserId && it.isNarrowingEligible }
+                store.savePendingQueue(remaining)
+                store.saveNarrowingQueue((store.loadNarrowingQueue() + moved).distinctBy { it.operationId })
+                meta = meta.copy(
+                    sessionId = null,
+                    sessionAppUserId = null,
+                    sessionEnvironment = null,
+                    contextSeeded = false,
+                    narrowingSession = AppActorIntegrationNarrowingSessionMetadata(
+                        appUserId = appUserId,
+                        installId = installId,
+                        sessionId = activeSessionId,
+                    ),
+                )
+            }
+        }
+
+        for (item in responseBody.results) {
+            when (item.status) {
+                STATUS_APPLIED, STATUS_DUPLICATE -> {
+                    completedIds += item.operationId
+                    meta = applySucceededItem(meta, item)
+                }
+                STATUS_CONFLICT -> {
+                    completedIds += item.operationId
+                    when (item.reason) {
+                        REASON_CONSENT_VERSION_CONFLICT -> {
+                            item.currentConsent?.let { snapshot ->
+                                val purpose = item.purpose
+                                if (purpose != null) {
+                                    meta = applyConsentSnapshot(meta, purpose, snapshot)
+                                }
+                            }
+                            if (firstError == null) {
+                                firstError = AppActorError.InvalidConfiguration(
+                                    "Integration consent conflict for '${item.purpose}'; server state adopted.",
+                                )
+                            }
+                        }
+                        REASON_CONSENT_VERSION_MISMATCH -> {
+                            needsConsentRefresh = true
+                            if (firstError == null) {
+                                firstError = AppActorError.InvalidConfiguration(
+                                    "Integration consent version mismatch for '${item.key}'; context refreshed.",
+                                )
+                            }
+                        }
+                        REASON_VERSION_CONFLICT -> {
+                            val currentVersion = item.currentServerVersion ?: item.version
+                            val key = item.key
+                            if (currentVersion != null && currentVersion > 0 && key != null) {
+                                val vKey = versionKey(item.scopeKind, key)
+                                val existing = meta.identifierVersions[vKey]
+                                meta = meta.copy(
+                                    identifierVersions = meta.identifierVersions + (
+                                        vKey to AppActorIntegrationIdentifierVersionRecord(
+                                            scopeKind = item.scopeKind,
+                                            scopeId = item.scopeId,
+                                            key = key,
+                                            serverVersion = currentVersion,
+                                            clientSeq = existing?.clientSeq ?: (item.clientSeq ?: 0L),
+                                            state = existing?.state ?: "active",
+                                        )
+                                    ),
+                                )
+                            }
+                            if (firstError == null) {
+                                firstError = AppActorError.InvalidConfiguration(
+                                    "Integration identifier version conflict for '${item.key}'.",
+                                )
+                            }
+                        }
+                        else -> {
+                            if (firstError == null) {
+                                firstError = AppActorError.InvalidConfiguration(
+                                    "Integration context conflict (${item.reason ?: "unknown"}) for '${item.key ?: item.purpose}'.",
+                                )
+                            }
+                        }
+                    }
+                }
+                STATUS_REJECTED -> {
+                    completedIds += item.operationId
+                    if (firstError == null) {
+                        firstError = AppActorError.InvalidConfiguration(
+                            "Integration command rejected (${item.reason ?: "unknown"}) for '${item.key ?: item.purpose}'.",
+                        )
+                    }
+                }
+            }
+        }
+
+        store.saveMetadata(meta)
+        if (narrowing) {
+            val remaining = store.loadNarrowingQueue().filterNot { it.operationId in completedIds }
+            store.saveNarrowingQueue(remaining)
+            if (remaining.isEmpty()) {
+                clearNarrowingSessionLocked()
+            }
+        } else {
+            val remaining = store.loadPendingQueue().filterNot { it.operationId in completedIds }
+            store.savePendingQueue(remaining)
+        }
+
+        if (needsConsentRefresh && !narrowing && responseBody.sessionMode == SESSION_MODE_ACTIVE) {
+            val currentMeta = store.loadMetadata()
+            val sessionId = currentMeta.sessionId
+            val currentProof = store.loadActiveProof()
+            if (sessionId != null && currentMeta.sessionAppUserId == appUserId && currentProof != null) {
+                runCatching {
+                    val active = ActiveSession(
+                        appUserId = appUserId,
+                        installId = installId,
+                        sessionId = sessionId,
+                        environment = currentMeta.sessionEnvironment ?: environment.wireValue,
+                        installProof = currentProof,
+                    )
+                    seedContextLocked(active, isIdentityCurrent)
+                }.onFailure { throwable ->
+                    throwIfCancellation(throwable)
+                    AppActorLogger.warn("Failed to refresh integration context after consent version mismatch.")
+                }
+            }
+        }
+
+        firstError?.let { throw it }
+    }
+
+    private suspend fun postBatchWithRetries(
+        appUserId: String,
+        installProof: String,
+        request: AppActorIntegrationContextRequestDTO,
+        narrowing: Boolean,
+        isIdentityCurrent: () -> Boolean,
+    ): com.appactor.android.backend.dto.AppActorIntegrationContextResponseDTO {
+        var busyAttempts = 0
+        while (true) {
+            ensureActive(isIdentityCurrent)
+            try {
+                val response = backendClient.postIntegrationContext(
+                    appUserId = appUserId,
+                    installProof = installProof,
+                    request = request,
+                )
+                return response.body?.data
+                    ?: throw AppActorError.Decoding("Empty integration context mutation response.")
+            } catch (http: AppActorBackendException.Http) {
+                if (http.statusCode == 503 && http.error?.code == CODE_BUSY && busyAttempts < MAX_BUSY_RETRIES) {
+                    busyAttempts += 1
+                    delayForBusy(http.retryAfterSeconds)
+                    continue
+                }
+                if (http.signatureVerified && http.statusCode == 403) {
+                    if (narrowing) {
+                        clearNarrowingSessionLocked()
+                    } else {
+                        clearActiveSessionLocked(store.loadMetadata(), dropPendingForUser = appUserId)
+                    }
+                }
+                throw mapBackendError(http)
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (error: AppActorError) {
+                throw error
+            } catch (throwable: Throwable) {
+                throw mapBackendError(throwable)
+            }
+        }
+    }
+
+    private fun applyContextState(state: AppActorIntegrationContextStateDTO) {
+        val current = store.loadMetadata()
+        val nextConsents = state.consents.mapValues { (_, dto) ->
+            AppActorIntegrationConsentRecord(
+                decision = dto.decision,
+                policyVersion = dto.policyVersion,
+                version = dto.version,
+            )
+        }
+        val nextDenied = current.localDeniedPurposes.filter { purpose ->
+            nextConsents[purpose]?.decision != DECISION_GRANTED
+        }.toSet()
+        val nextVersions = state.identifiers.associate { item ->
+            versionKey(item.scopeKind, item.key) to AppActorIntegrationIdentifierVersionRecord(
+                scopeKind = item.scopeKind,
+                scopeId = item.scopeId,
+                key = item.key,
+                serverVersion = item.serverVersion,
+                clientSeq = item.clientSeq,
+                state = item.state,
+            )
+        }
+        store.saveMetadata(
+            current.copy(
+                contextSeeded = true,
+                consents = nextConsents,
+                localDeniedPurposes = nextDenied,
+                identifierVersions = nextVersions,
+            ),
+        )
+    }
+
+    private fun applySucceededItem(
+        meta: AppActorIntegrationContextMetadata,
+        item: AppActorIntegrationContextItemResultDTO,
+    ): AppActorIntegrationContextMetadata {
+        return when (item.kind) {
+            KIND_SET_CONSENT -> {
+                val purpose = item.purpose ?: return meta
+                val snapshot = item.currentConsent ?: return meta
+                applyConsentSnapshot(meta, purpose, snapshot)
+            }
+            KIND_SET_IDENTIFIER, KIND_CLEAR_IDENTIFIER -> {
+                val key = item.key ?: return meta
+                val version = item.version ?: return meta
+                val seq = item.clientSeq ?: 0L
+                val vKey = versionKey(item.scopeKind, key)
+                val state = if (item.kind == KIND_SET_IDENTIFIER) "active" else "deleted"
+                meta.copy(
+                    identifierVersions = meta.identifierVersions + (
+                        vKey to AppActorIntegrationIdentifierVersionRecord(
+                            scopeKind = item.scopeKind,
+                            scopeId = item.scopeId,
+                            key = key,
+                            serverVersion = version,
+                            clientSeq = seq,
+                            state = state,
+                        )
+                    ),
+                )
+            }
+            else -> meta
+        }
+    }
+
+    private fun applyConsentSnapshot(
+        meta: AppActorIntegrationContextMetadata,
+        purpose: String,
+        snapshot: AppActorIntegrationConsentSnapshotDTO,
+    ): AppActorIntegrationContextMetadata {
+        val nextDenied = when (snapshot.decision) {
+            DECISION_GRANTED -> meta.localDeniedPurposes - purpose
+            DECISION_DENIED -> meta.localDeniedPurposes + purpose
+            else -> meta.localDeniedPurposes
+        }
+        return meta.copy(
+            consents = meta.consents + (
+                purpose to AppActorIntegrationConsentRecord(
+                    decision = snapshot.decision,
+                    policyVersion = snapshot.policyVersion,
+                    version = snapshot.version,
+                )
+            ),
+            localDeniedPurposes = nextDenied,
+        )
+    }
+
+    private fun clearActiveSessionLocked(
+        meta: AppActorIntegrationContextMetadata,
+        dropPendingForUser: String?,
+    ) {
+        store.saveActiveProof(null)
+        if (dropPendingForUser != null) {
+            store.savePendingQueue(store.loadPendingQueue().filterNot { it.appUserId == dropPendingForUser })
+        }
+        store.saveMetadata(
+            meta.copy(
+                sessionId = null,
+                sessionAppUserId = null,
+                sessionEnvironment = null,
+                contextSeeded = false,
+                consents = emptyMap(),
+                localDeniedPurposes = emptySet(),
+                identifierVersions = emptyMap(),
+            ),
+        )
+    }
+
+    private fun clearNarrowingSessionLocked() {
+        val meta = store.loadMetadata()
+        store.saveNarrowingProof(null)
+        store.saveNarrowingQueue(emptyList())
+        store.saveMetadata(meta.copy(narrowingSession = null))
+    }
+
+    private fun requireGrantedConsent(
+        meta: AppActorIntegrationContextMetadata,
+        purpose: AppActorIntegrationConsentPurpose,
+        identifierKey: String,
+    ): AppActorIntegrationConsentRecord {
+        if (purpose.wireValue in meta.localDeniedPurposes) {
+            throw AppActorError.InvalidConfiguration(
+                "Integration consent for '${purpose.wireValue}' is denied; cannot set '$identifierKey'.",
+            )
+        }
+        val consent = meta.consents[purpose.wireValue]
+        if (consent == null || consent.decision != DECISION_GRANTED) {
+            val state = consent?.decision ?: DECISION_UNKNOWN
+            throw AppActorError.InvalidConfiguration(
+                "Integration consent for '${purpose.wireValue}' is '$state'; explicitly grant consent before setting '$identifierKey'.",
+            )
+        }
+        return consent
+    }
+
+    private fun hasActiveSessionFor(meta: AppActorIntegrationContextMetadata, appUserId: String): Boolean {
+        return meta.sessionId != null &&
+            meta.sessionAppUserId == appUserId &&
+            meta.sessionEnvironment == environment.wireValue &&
+            store.loadActiveProof() != null
+    }
+
+    private fun hasVerifiedAdvertisingConsent(
+        meta: AppActorIntegrationContextMetadata,
+        appUserId: String,
+    ): Boolean {
+        val advertising = AppActorIntegrationConsentPurpose.Advertising.wireValue
+        if (advertising in meta.localDeniedPurposes) return false
+        if (meta.sessionId == null ||
+            meta.sessionAppUserId != appUserId ||
+            meta.sessionEnvironment != environment.wireValue ||
+            !meta.contextSeeded ||
+            store.loadActiveProof() == null
+        ) {
+            return false
+        }
+        return meta.consents[advertising]?.decision == DECISION_GRANTED
+    }
+
+    private fun enqueuePendingReplacing(
+        command: AppActorPendingIntegrationCommand,
+        shouldReplace: (AppActorPendingIntegrationCommand) -> Boolean,
+    ) {
+        val updated = store.loadPendingQueue().filterNot(shouldReplace) + command
+        store.savePendingQueue(updated)
+    }
+
+    private fun enqueueNarrowingCommand(command: AppActorPendingIntegrationCommand) {
+        val updated = store.loadNarrowingQueue().filterNot { existing ->
+            existing.appUserId == command.appUserId &&
+                existing.kind == command.kind &&
+                ((command.kind == KIND_SET_CONSENT && existing.purpose == command.purpose) ||
+                    (command.kind == KIND_CLEAR_IDENTIFIER && existing.scopeKind == command.scopeKind && existing.key == command.key))
+        } + command
+        store.saveNarrowingQueue(updated)
+    }
+
+    private fun nextClientSeq(meta: AppActorIntegrationContextMetadata): Long {
+        if (meta.nextClientSeq >= AppActorIntegrationValidation.MAX_CLIENT_SEQ) {
+            throw AppActorError.InvalidConfiguration("Integration identifier sequence limit reached.")
+        }
+        return meta.nextClientSeq + 1L
+    }
+
+    private suspend fun delayForBusy(retryAfterSeconds: Double?) {
+        val baseSeconds = retryAfterSeconds?.takeIf { it > 0.0 } ?: DEFAULT_BUSY_RETRY_AFTER_SECONDS
+        val baseMs = min((baseSeconds * 1_000.0).toLong(), MAX_BUSY_DELAY_MS)
+        val jitter = jitterMillis(baseMs / 4L)
+        delayMs(min(baseMs + jitter, MAX_BUSY_DELAY_MS))
+    }
+
+    private fun ensureActive(isIdentityCurrent: () -> Boolean) {
+        if (wiped) throw AppActorError.NotConfigured
+        if (!isIdentityCurrent()) {
+            throw AppActorError.Network("State changed while performing the operation. Please retry.")
+        }
+    }
+
+    private fun identifierPurposeForKey(key: String?): AppActorIntegrationConsentPurpose? {
+        if (key == null) return null
+        if (key == AppActorIntegrationValidation.GPS_ADID_KEY) return AppActorIntegrationConsentPurpose.Advertising
+        return AppActorIntegrationIdentifier.fromWireValue(key)?.purpose
+    }
+
+    private fun AppActorPendingIntegrationCommand.toWireDTO(): AppActorIntegrationContextCommandDTO {
+        return AppActorIntegrationContextCommandDTO(
+            operationId = operationId,
+            kind = kind,
+            scopeKind = scopeKind,
+            scopeId = scopeId,
+            key = key,
+            value = value,
+            clientSeq = clientSeq,
+            expectedServerVersion = expectedServerVersion,
+            expectedConsentVersion = expectedConsentVersion,
+            observedAt = observedAt,
+            purpose = purpose,
+            decision = decision,
+            policyVersion = policyVersion,
+            expectedVersion = expectedVersion,
+        )
+    }
+
+    private fun mapBackendError(throwable: Throwable): AppActorError {
+        return when (throwable) {
+            is AppActorError -> throwable
+            is AppActorBackendException.Network -> AppActorError.Network(throwable.description, throwable.throwable)
+            is AppActorBackendException.Decoding -> AppActorError.Decoding(throwable.description, throwable.throwable)
+            is AppActorBackendException.CustomerNotFound -> AppActorError.CustomerNotFound(
+                appUserId = throwable.appUserId,
+                description = throwable.message ?: "Customer not found.",
+                requestId = throwable.requestId,
+            )
+            is AppActorBackendException.Http -> {
+                if (throwable.statusCode >= 500 || throwable.statusCode == 429) {
+                    AppActorError.Server(
+                        description = throwable.message ?: "Integration context request failed.",
+                        statusCode = throwable.statusCode,
+                        scope = throwable.error?.scope,
+                        retryAfterSeconds = throwable.retryAfterSeconds,
+                        throwable = throwable,
+                    )
+                } else {
+                    AppActorError.Unknown(throwable.message ?: "Integration context request failed.", throwable)
+                }
+            }
+            else -> AppActorError.Unknown(throwable.message ?: "Integration context request failed.", throwable)
+        }
+    }
+
+    private fun newOperationId(): String = "op_${UUID.randomUUID().toString().lowercase(Locale.ROOT)}"
+
+    private fun versionKey(scopeKind: String, key: String): String = "$scopeKind:$key"
+
+    private companion object {
+        const val KIND_SET_CONSENT = "set_consent"
+        const val KIND_SET_IDENTIFIER = "set_identifier"
+        const val KIND_CLEAR_IDENTIFIER = "clear_identifier"
+
+        const val DECISION_GRANTED = "granted"
+        const val DECISION_DENIED = "denied"
+        const val DECISION_UNKNOWN = "unknown"
+
+        const val SESSION_MODE_ACTIVE = "active"
+        const val SESSION_MODE_NARROWING = "revoked_logout_narrowing_only"
+
+        const val STATUS_APPLIED = "applied"
+        const val STATUS_DUPLICATE = "duplicate"
+        const val STATUS_CONFLICT = "conflict"
+        const val STATUS_REJECTED = "rejected"
+
+        const val REASON_CONSENT_VERSION_CONFLICT = "consent_version_conflict"
+        const val REASON_CONSENT_VERSION_MISMATCH = "consent_version_mismatch"
+        const val REASON_VERSION_CONFLICT = "version_conflict"
+
+        const val CODE_BUSY = "INTEGRATION_CONTEXT_BUSY"
+        const val CODE_CONFLICT = "CONFLICT"
+        const val CODE_ALIAS_NOT_CANONICAL = "ALIAS_NOT_CANONICAL"
+
+        const val MAX_BUSY_RETRIES = 2
+        const val DEFAULT_BUSY_RETRY_AFTER_SECONDS = 2.0
+        const val MAX_BUSY_DELAY_MS = 10_000L
+    }
+}

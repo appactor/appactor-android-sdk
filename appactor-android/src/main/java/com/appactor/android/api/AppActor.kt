@@ -47,6 +47,10 @@ import com.appactor.android.models.AppActorEntitlementInfo
 import com.appactor.android.models.AppActorError
 import com.appactor.android.models.AppActorExperiment
 import com.appactor.android.models.AppActorExperimentAssignment
+import com.appactor.android.models.AppActorIntegrationConsentDecision
+import com.appactor.android.models.AppActorIntegrationConsentPurpose
+import com.appactor.android.models.AppActorIntegrationEnvironment
+import com.appactor.android.models.AppActorIntegrationIdentifier
 import com.appactor.android.models.AppActorOffering
 import com.appactor.android.models.AppActorOfferings
 import com.appactor.android.models.AppActorOptions
@@ -434,6 +438,29 @@ public object AppActor {
         }
     }
 
+    public suspend fun configure(
+        context: Context,
+        apiKey: String,
+        appUserId: String? = null,
+        options: AppActorOptions = AppActorOptions(),
+        integrationEnvironment: AppActorIntegrationEnvironment?,
+    ) {
+        lockedTransition("Failed to configure AppActor.") {
+            if (resetWipe != null || runtime != null) {
+                return@lockedTransition
+            }
+            configureInternal(
+                configuration = AppActorConfiguration(
+                    context = context,
+                    apiKey = apiKey,
+                    appUserId = appUserId,
+                    options = options.toLegacyOptions(),
+                    integrationEnvironment = integrationEnvironment,
+                ),
+            )
+        }
+    }
+
     // The wipe must finish even when the caller is cancelled.
     public suspend fun reset(): Unit = withContext(NonCancellable + Dispatchers.IO) {
         val wipe = CompletableDeferred<Unit>()
@@ -486,6 +513,7 @@ public object AppActor {
             clearStore { currentRuntime.remoteConfigManager.clearCache(currentAppUserId) }
             clearStore { currentRuntime.experimentManager.clearCache(null) }
             clearStore { currentRuntime.attributesManager.clearQueue() }
+            clearStore { currentRuntime.integrationContextManager.wipe() }
             clearStore { currentRuntime.identityStore.clearIdentity() }
             // The session's own stores reject later writes from operations still in flight.
             clearStore { currentRuntime.eTagManager.wipe() }
@@ -564,6 +592,10 @@ public object AppActor {
                         toAppUserId = loginTargetUserId,
                     )
                 }
+                currentRuntime.integrationContextManager.onLogInTransition(
+                    previousAppUserId = currentAppUserId,
+                    newAppUserId = loginTargetUserId,
+                )
                 // A failed login leaves the user as they were, caches included.
                 if (currentAppUserId != currentRuntime.identityStore.currentAppUserId) {
                     currentRuntime.customerManager.clearCache(currentAppUserId)
@@ -607,7 +639,7 @@ public object AppActor {
 
     public suspend fun logOut() {
         cancelStartupBeforeTransition()
-        val (callbacks, profileContextTarget) = lockedTransition("Failed to log out.") {
+        val (callbacks, profileContextTarget, integrationLogout) = lockedTransition("Failed to log out.") {
             bumpIdentityEpochLocked()
             val currentRuntime = requireConfiguredRuntime()
             val currentAppUserId = currentRuntime.identityStore.currentAppUserId
@@ -620,9 +652,10 @@ public object AppActor {
 
             var transitionResults = emptyList<AppActorPurchaseUpdateProcessingResult>()
             currentRuntime.paymentProcessor.beginIdentityTransition()
-            val callbacks = try {
+            val (callbacks, newAppUserId, logoutDispatch) = try {
                 flushOutgoingUserAttributes(currentRuntime, currentAppUserId)
                 currentRuntime.paymentProcessor.drainAll(notifyPermanentRejections = false)
+                val logoutDispatch = currentRuntime.integrationContextManager.beginLogOut(currentAppUserId)
                 currentRuntime.customerManager.clearCache(currentAppUserId)
                 currentRuntime.remoteConfigManager.clearCache(currentAppUserId)
                 currentRuntime.experimentManager.clearCache(currentAppUserId)
@@ -637,14 +670,19 @@ public object AppActor {
                     AppActorCustomerInfo.empty,
                     identityEpoch,
                 )
-                callbacks to newAppUserId
+                Triple(callbacks, newAppUserId, logoutDispatch)
             } finally {
                 transitionResults = currentRuntime.paymentProcessor.endIdentityTransition()
             }
             transitionResults.forEach { result ->
-                purchaseUpdatePublishCallbackIfCurrentLocked(currentRuntime, result)?.let(callbacks.first::add)
+                purchaseUpdatePublishCallbackIfCurrentLocked(currentRuntime, result)?.let(callbacks::add)
             }
-            callbacks.first to (currentRuntime to callbacks.second)
+            Triple(callbacks, currentRuntime to newAppUserId, logoutDispatch)
+        }
+        integrationLogout?.let { dispatch ->
+            withContext(Dispatchers.IO) {
+                profileContextTarget.first.integrationContextManager.sendLogoutIfNeeded(dispatch)
+            }
         }
         callbacks.forEach { (callback, info, epoch) ->
             deliverOnMainIfCurrent(profileContextTarget.first.sessionId, epoch) {
@@ -1094,6 +1132,67 @@ public object AppActor {
     public suspend fun setPhoneNumber(phoneNumber: String?) {
         phoneNumber?.let(AppActorAttributesValidation::validatePhoneNumber)
         setReservedString(AppActorAttributeReservedKeys.phoneNumber, phoneNumber)
+    }
+
+    public suspend fun setIntegrationConsent(
+        purpose: AppActorIntegrationConsentPurpose,
+        decision: AppActorIntegrationConsentDecision,
+    ) {
+        executeWrite { snapshot ->
+            snapshot.runtime.integrationContextManager.setConsent(
+                appUserId = snapshot.appUserId,
+                purpose = purpose,
+                decision = decision,
+                isIdentityCurrent = { isIdentitySnapshotCurrent(snapshot) },
+            )
+        }
+    }
+
+    public suspend fun setIntegrationIdentifier(
+        identifier: AppActorIntegrationIdentifier,
+        value: String,
+    ) {
+        executeWrite { snapshot ->
+            snapshot.runtime.integrationContextManager.setIdentifier(
+                appUserId = snapshot.appUserId,
+                identifier = identifier,
+                value = value,
+                isIdentityCurrent = { isIdentitySnapshotCurrent(snapshot) },
+            )
+        }
+    }
+
+    public suspend fun setIntegrationIdentifiers(
+        identifiers: Map<AppActorIntegrationIdentifier, String>,
+    ) {
+        executeWrite { snapshot ->
+            snapshot.runtime.integrationContextManager.setIdentifiers(
+                appUserId = snapshot.appUserId,
+                identifiers = identifiers,
+                isIdentityCurrent = { isIdentitySnapshotCurrent(snapshot) },
+            )
+        }
+    }
+
+    public suspend fun clearIntegrationIdentifier(
+        identifier: AppActorIntegrationIdentifier,
+    ) {
+        executeWrite { snapshot ->
+            snapshot.runtime.integrationContextManager.clearIdentifier(
+                appUserId = snapshot.appUserId,
+                identifier = identifier,
+                isIdentityCurrent = { isIdentitySnapshotCurrent(snapshot) },
+            )
+        }
+    }
+
+    public suspend fun collectDeviceIdentifiers() {
+        executeWrite { snapshot ->
+            snapshot.runtime.integrationContextManager.collectDeviceIdentifiers(
+                appUserId = snapshot.appUserId,
+                isIdentityCurrent = { isIdentitySnapshotCurrent(snapshot) },
+            )
+        }
     }
 
     public suspend fun getRemoteConfigs(): AppActorRemoteConfigs {
@@ -1828,6 +1927,11 @@ public object AppActor {
 
     private fun runtimeIfCurrentLocked(snapshot: AppActorOperationSnapshot): AppActorRuntimeState? =
         runtime?.takeIf { it.sessionId == snapshot.runtime.sessionId && identityEpoch == snapshot.epoch }
+
+    private fun isIdentitySnapshotCurrent(snapshot: AppActorOperationSnapshot): Boolean =
+        synchronized(this) {
+            runtimeIfCurrentLocked(snapshot)?.identityStore?.currentAppUserId == snapshot.appUserId
+        }
 
     // A drain or sync also finishes purchases other users left queued; their customer info must
     // not reach this user's session.

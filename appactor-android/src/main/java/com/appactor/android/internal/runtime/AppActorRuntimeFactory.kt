@@ -16,15 +16,19 @@ import com.appactor.android.cache.AppActorOfferingsCacheStore
 import com.appactor.android.cache.AppActorRemoteConfigsCacheStore
 import com.appactor.android.managers.AppActorCustomerManager
 import com.appactor.android.managers.AppActorAttributesManager
+import com.appactor.android.managers.AppActorDeviceIdentifierCollector
 import com.appactor.android.managers.AppActorExperimentManager
+import com.appactor.android.managers.AppActorIntegrationContextManager
 import com.appactor.android.managers.AppActorOfferingsManager
 import com.appactor.android.managers.AppActorRemoteConfigManager
 import com.appactor.android.models.AppActorConfiguration
 import com.appactor.android.models.AppActorCustomerInfo
+import com.appactor.android.models.AppActorIntegrationEnvironmentResolver
 import com.appactor.android.models.AppActorReceiptPipelineEvent
 import com.appactor.android.pipeline.AppActorPaymentProcessor
 import com.appactor.android.storage.AppActorAtomicJsonPostedLedgerStore
 import com.appactor.android.storage.AppActorAtomicJsonReceiptQueueStore
+import com.appactor.android.storage.AppActorEncryptedIntegrationContextStore
 import com.appactor.android.storage.AppActorSharedPrefsAttributeQueueStore
 import com.appactor.android.storage.AppActorSharedPrefsIdentityStore
 import kotlinx.coroutines.cancel
@@ -202,6 +206,20 @@ internal class AppActorRuntimeFactory(
             platformInfoProvider = { configuration.options.platformInfo },
             countryProvider = countryProvider,
         )
+        val integrationContextStore = AppActorEncryptedIntegrationContextStore(
+            context = configuration.applicationContext,
+            apiKey = configuration.apiKey,
+            directory = directory,
+        )
+        val integrationContextManager = AppActorIntegrationContextManager(
+            backendClient = backendClient,
+            store = integrationContextStore,
+            environment = AppActorIntegrationEnvironmentResolver.resolve(
+                explicitOverride = configuration.integrationEnvironment,
+                configurationEnvironment = configuration.environment,
+            ),
+            deviceIdentifierCollector = AppActorDeviceIdentifierCollector(configuration.applicationContext),
+        )
         val cachedCustomerInfo = identityStore.currentAppUserId
             ?.let(customerManager::cachedInfo)
             ?: AppActorCustomerInfo.empty
@@ -221,6 +239,7 @@ internal class AppActorRuntimeFactory(
             offeringsManager = offeringsManager,
             customerManager = customerManager,
             attributesManager = attributesManager,
+            integrationContextManager = integrationContextManager,
             paymentProcessor = AppActorPaymentProcessor(
                 configuration = configuration,
                 backendClient = backendClient,
@@ -235,6 +254,7 @@ internal class AppActorRuntimeFactory(
                 beforeReceipt = { user -> attributesManager.prepareForReceipt(user) },
                 onPipelineEvent = onPipelineEvent,
                 backgroundScope = scope,
+                integrationInstallIdProvider = { integrationContextManager.cachedInstallId },
             ),
             scope = scope,
             remoteConfigManager = remoteConfigManager,

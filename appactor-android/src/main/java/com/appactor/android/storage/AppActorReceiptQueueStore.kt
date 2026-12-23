@@ -65,6 +65,7 @@ internal data class AppActorReceiptQueueItem(
     val lastError: String? = null,
     val offeringId: String? = null,
     val packageId: String? = null,
+    val integrationInstallId: String? = null,
 ) {
     /** Older versions did not stamp [deadLetteredAtMillis]; their last update is the closest. */
     val deadLetterRetentionStartMillis: Long
@@ -264,6 +265,7 @@ internal class AppActorAtomicJsonReceiptQueueStore(
                     sdkVersion = if (adoptClientContext) item.sdkVersion else existing.sdkVersion,
                     offeringId = item.offeringId ?: existing.offeringId,
                     packageId = item.packageId ?: existing.packageId,
+                    integrationInstallId = existing.integrationInstallId ?: item.integrationInstallId,
                     isAcknowledged = existing.isAcknowledged || item.isAcknowledged,
                     shouldAcknowledge = existing.shouldAcknowledge || item.shouldAcknowledge,
                     shouldConsume = existing.shouldConsume || item.shouldConsume,
