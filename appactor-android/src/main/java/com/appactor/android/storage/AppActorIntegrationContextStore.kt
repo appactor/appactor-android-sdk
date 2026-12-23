@@ -52,10 +52,53 @@ internal data class AppActorIntegrationContextMetadata(
     val contextSeeded: Boolean = false,
     val sessionedUserIds: Set<String> = emptySet(),
     val consents: Map<String, AppActorIntegrationConsentRecord> = emptyMap(),
+    // Retained only for backward-compatible deserialization and migrated on load.
     val localDeniedPurposes: Set<String> = emptySet(),
+    val localDeniedPurposesByUser: Map<String, Set<String>> = emptyMap(),
     val identifierVersions: Map<String, AppActorIntegrationIdentifierVersionRecord> = emptyMap(),
     val narrowingSession: AppActorIntegrationNarrowingSessionMetadata? = null,
-)
+) {
+    fun localDeniedPurposesFor(appUserId: String): Set<String> =
+        localDeniedPurposesByUser[appUserId].orEmpty()
+
+    fun withAddedLocalDeniedPurposes(
+        appUserId: String,
+        purposes: Set<String>,
+    ): AppActorIntegrationContextMetadata {
+        if (purposes.isEmpty()) return this
+        val next = localDeniedPurposesFor(appUserId) + purposes
+        return copy(localDeniedPurposesByUser = localDeniedPurposesByUser + (appUserId to next))
+    }
+
+    fun withRemovedLocalDeniedPurpose(
+        appUserId: String,
+        purpose: String,
+    ): AppActorIntegrationContextMetadata {
+        val current = localDeniedPurposesByUser[appUserId] ?: return this
+        if (purpose !in current) return this
+        val next = current - purpose
+        val nextMap = if (next.isEmpty()) {
+            localDeniedPurposesByUser - appUserId
+        } else {
+            localDeniedPurposesByUser + (appUserId to next)
+        }
+        return copy(localDeniedPurposesByUser = nextMap)
+    }
+
+    fun migrateLegacyLocalDenials(): AppActorIntegrationContextMetadata {
+        if (localDeniedPurposes.isEmpty()) return this
+        val migrated = if (sessionAppUserId != null) {
+            val merged = localDeniedPurposesByUser[sessionAppUserId].orEmpty() + localDeniedPurposes
+            localDeniedPurposesByUser + (sessionAppUserId to merged)
+        } else {
+            localDeniedPurposesByUser
+        }
+        return copy(
+            localDeniedPurposes = emptySet(),
+            localDeniedPurposesByUser = migrated,
+        )
+    }
+}
 
 @Serializable
 internal data class AppActorPendingIntegrationCommand(
@@ -144,12 +187,13 @@ internal class AppActorEncryptedIntegrationContextStore(
 
     override fun loadMetadata(): AppActorIntegrationContextMetadata = synchronized(lock) {
         val raw = preferences.getString(KEY_METADATA, null) ?: return AppActorIntegrationContextMetadata()
-        return runCatching {
+        val decoded = runCatching {
             AppActorBackendJson.instance.decodeFromString(
                 AppActorIntegrationContextMetadata.serializer(),
                 raw,
             )
-        }.getOrElse { AppActorIntegrationContextMetadata() }
+        }.getOrElse { return AppActorIntegrationContextMetadata() }
+        return decoded.migrateLegacyLocalDenials()
     }
 
     override fun saveMetadata(metadata: AppActorIntegrationContextMetadata) = synchronized(lock) {

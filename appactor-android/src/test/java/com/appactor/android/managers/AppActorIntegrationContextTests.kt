@@ -527,7 +527,7 @@ class AppActorIntegrationContextTests {
         }.exceptionOrNull()
         assertTrue(blockedErr is AppActorError.InvalidConfiguration)
         assertEquals("denied", store.loadMetadata().consents["advertising"]?.decision)
-        assertTrue("advertising" in store.loadMetadata().localDeniedPurposes)
+        assertTrue("advertising" in store.loadMetadata().localDeniedPurposesFor("user_1"))
         assertTrue(store.loadPendingQueue().none { it.kind == "set_identifier" })
         manager.collectDeviceIdentifiers("user_1") { true }
         assertEquals(0, readerCalls)
@@ -805,7 +805,7 @@ class AppActorIntegrationContextTests {
         val backend = FakeIntegrationBackend()
         val manager = newManager(backend, store)
         manager.setConsent("user_1", AppActorIntegrationConsentPurpose.Attribution, AppActorIntegrationConsentDecision.Denied) { true }
-        assertTrue("attribution" in store.loadMetadata().localDeniedPurposes)
+        assertTrue("attribution" in store.loadMetadata().localDeniedPurposesFor("user_1"))
 
         // Force a re-seed with a stale GET returning granted.
         store.saveMetadata(store.loadMetadata().copy(contextSeeded = false))
@@ -829,11 +829,11 @@ class AppActorIntegrationContextTests {
             manager.setIdentifier("user_1", AppActorIntegrationIdentifier.AppsFlyerId, "af_1") { true }
         }.exceptionOrNull()
         assertTrue(err is AppActorError.InvalidConfiguration)
-        assertTrue("attribution" in store.loadMetadata().localDeniedPurposes)
+        assertTrue("attribution" in store.loadMetadata().localDeniedPurposesFor("user_1"))
 
         // Explicit set_consent(Granted) removes local denial.
         manager.setConsent("user_1", AppActorIntegrationConsentPurpose.Attribution, AppActorIntegrationConsentDecision.Granted) { true }
-        assertFalse("attribution" in store.loadMetadata().localDeniedPurposes)
+        assertFalse("attribution" in store.loadMetadata().localDeniedPurposesFor("user_1"))
     }
 
     @Test
@@ -1191,7 +1191,7 @@ class AppActorIntegrationContextTests {
         assertTrue(queueAfterDeny.none { it.kind == "set_consent" && it.decision == "granted" })
         assertTrue(queueAfterDeny.none { it.key == "appsflyer_id" })
         assertTrue(queueAfterDeny.any { it.kind == "set_consent" && it.purpose == "attribution" && it.decision == "denied" })
-        assertTrue("attribution" in store.loadMetadata().localDeniedPurposes)
+        assertTrue("attribution" in store.loadMetadata().localDeniedPurposesFor("user_1"))
 
         // When set_consent(Denied) receives consent_version_conflict returning granted, keep local denial.
         backend.onPostContext = { _, _, req ->
@@ -1238,7 +1238,7 @@ class AppActorIntegrationContextTests {
         assertTrue(conflictErr is AppActorError.Server)
         assertEquals(5, store.loadMetadata().consents["attribution"]?.version)
         assertEquals("granted", store.loadMetadata().consents["attribution"]?.decision)
-        assertTrue("attribution" in store.loadMetadata().localDeniedPurposes)
+        assertTrue("attribution" in store.loadMetadata().localDeniedPurposesFor("user_1"))
         val blockedErr = runCatching {
             manager.setIdentifier("user_1", AppActorIntegrationIdentifier.AppsFlyerId, "af_blocked") { true }
         }.exceptionOrNull()
@@ -1371,16 +1371,24 @@ class AppActorIntegrationContextTests {
         manager.flushNarrowingQueueIfNeeded()
         assertNull(store.loadNarrowingProof())
         assertTrue(store.loadNarrowingQueue().isEmpty())
-        assertFalse("attribution" in store.loadMetadata().localDeniedPurposes)
+        assertFalse("attribution" in store.loadMetadata().localDeniedPurposesFor("user_b"))
         assertEquals("granted", store.loadMetadata().consents["attribution"]?.decision)
         assertEquals(1, store.loadMetadata().consents["attribution"]?.version)
         manager.setIdentifier("user_b", AppActorIntegrationIdentifier.AppsFlyerId, "af_user_b") { true }
 
-        // Pre-session localDeniedPurposes is also cleared when switching users via onLogInTransition.
-        store.saveMetadata(store.loadMetadata().copy(sessionId = null, sessionAppUserId = null, consents = emptyMap(), localDeniedPurposes = setOf("attribution")))
+        // Pre-session localDeniedPurposes for user_a does not leak to user_c on logIn transition.
+        store.saveMetadata(
+            store.loadMetadata().copy(
+                sessionId = null,
+                sessionAppUserId = null,
+                consents = emptyMap(),
+                localDeniedPurposesByUser = mapOf("user_a" to setOf("attribution")),
+            ),
+        )
         store.saveActiveProof(null)
         manager.onLogInTransition("user_a", "user_c")
-        assertTrue(store.loadMetadata().localDeniedPurposes.isEmpty())
+        assertTrue(store.loadMetadata().localDeniedPurposesFor("user_c").isEmpty())
+        assertEquals(setOf("attribution"), store.loadMetadata().localDeniedPurposesFor("user_a"))
     }
 
     @Test
@@ -1529,6 +1537,123 @@ class AppActorIntegrationContextTests {
         assertEquals("gps_adid", calls[1].third.commands.single().key)
         assertEquals("123e4567-e89b-12d3-a456-426614174000", calls[1].third.commands.single().value)
         assertTrue(store.loadPendingQueue().isEmpty())
+    }
+
+    @Test
+    fun `verified 403 invalidating active session preserves per-user localDeniedPurposes on re-seed`() = runBlocking {
+        val store = newStore()
+        val backend = FakeIntegrationBackend()
+        val manager = newManager(backend, store)
+
+        manager.setConsent("user_1", AppActorIntegrationConsentPurpose.Attribution, AppActorIntegrationConsentDecision.Denied) { true }
+        assertTrue("attribution" in store.loadMetadata().localDeniedPurposesFor("user_1"))
+
+        backend.onPostContext = { _, _, _ -> throw httpError(403, "FORBIDDEN", "Session revoked", verified = true) }
+        assertTrue(
+            runCatching {
+                manager.clearIdentifier("user_1", AppActorIntegrationIdentifier.AppsFlyerId) { true }
+            }.exceptionOrNull() is AppActorError.Server,
+        )
+        assertNull(store.loadActiveProof())
+        assertNull(store.loadMetadata().sessionId)
+        assertTrue("attribution" in store.loadMetadata().localDeniedPurposesFor("user_1"))
+
+        // New session seeded with stale server granted still respects preserved local denial.
+        backend.onPostContext = null
+        backend.onGetContext = { _, installId, _ ->
+            AppActorBackendHttpResponse(
+                body = AppActorIntegrationContextStateEnvelopeDTO(
+                    data = AppActorIntegrationContextStateDTO(
+                        schemaVersion = 1,
+                        installId = installId,
+                        consents = mapOf(
+                            "attribution" to AppActorIntegrationConsentSnapshotDTO("granted", "id-p1", 2),
+                        ),
+                        identifiers = emptyList(),
+                    ),
+                ),
+                statusCode = 200,
+                signatureVerified = true,
+            )
+        }
+        val err = runCatching {
+            manager.setIdentifier("user_1", AppActorIntegrationIdentifier.AppsFlyerId, "af_1") { true }
+        }.exceptionOrNull()
+        assertTrue(err is AppActorError.InvalidConfiguration)
+        assertTrue("attribution" in store.loadMetadata().localDeniedPurposesFor("user_1"))
+
+        manager.setConsent("user_1", AppActorIntegrationConsentPurpose.Attribution, AppActorIntegrationConsentDecision.Granted) { true }
+        assertFalse("attribution" in store.loadMetadata().localDeniedPurposesFor("user_1"))
+        manager.setIdentifier("user_1", AppActorIntegrationIdentifier.AppsFlyerId, "af_1") { true }
+    }
+
+    @Test
+    fun `offline setConsent Denied for user B clears stale user A session and keeps B denied until Granted`() = runBlocking {
+        var readerCalls = 0
+        val store = newStore()
+        val backend = FakeIntegrationBackend()
+        val initialManager = newManager(backend, store)
+        initialManager.setConsent("user_a", AppActorIntegrationConsentPurpose.Attribution, AppActorIntegrationConsentDecision.Granted) { true }
+        assertEquals("user_a", store.loadMetadata().sessionAppUserId)
+        assertNotNull(store.loadActiveProof())
+
+        // Simulate restart with user A's saved session and offline backend for user B.
+        backend.onCreateSession = { _, _ -> throw AppActorBackendException.Network("offline") }
+        val restartedManager = newManager(
+            backend = backend,
+            store = store,
+            advertisingIdReader = {
+                readerCalls += 1
+                AppActorAdvertisingIdInfo("123E4567-E89B-12D3-A456-426614174000", isLimitAdTrackingEnabled = false)
+            },
+        )
+        assertTrue(
+            runCatching {
+                restartedManager.setConsent("user_b", AppActorIntegrationConsentPurpose.Attribution, AppActorIntegrationConsentDecision.Denied) { true }
+            }.exceptionOrNull() is AppActorError.Network,
+        )
+        assertTrue(
+            runCatching {
+                restartedManager.setConsent("user_b", AppActorIntegrationConsentPurpose.Advertising, AppActorIntegrationConsentDecision.Denied) { true }
+            }.exceptionOrNull() is AppActorError.Network,
+        )
+        assertNull(store.loadActiveProof())
+        assertNull(store.loadMetadata().sessionId)
+        assertEquals(setOf("attribution", "advertising"), store.loadMetadata().localDeniedPurposesFor("user_b"))
+
+        // Back online with server returning granted: B stays blocked until explicit Granted.
+        backend.onCreateSession = null
+        backend.onGetContext = { _, installId, _ ->
+            AppActorBackendHttpResponse(
+                body = AppActorIntegrationContextStateEnvelopeDTO(
+                    data = AppActorIntegrationContextStateDTO(
+                        schemaVersion = 1,
+                        installId = installId,
+                        consents = mapOf(
+                            "attribution" to AppActorIntegrationConsentSnapshotDTO("granted", "id-p1", 1),
+                            "advertising" to AppActorIntegrationConsentSnapshotDTO("granted", "id-p1", 1),
+                        ),
+                        identifiers = emptyList(),
+                    ),
+                ),
+                statusCode = 200,
+                signatureVerified = true,
+            )
+        }
+        val err = runCatching {
+            restartedManager.setIdentifier("user_b", AppActorIntegrationIdentifier.AppsFlyerId, "af_b") { true }
+        }.exceptionOrNull()
+        assertTrue(err is AppActorError.InvalidConfiguration)
+        restartedManager.collectDeviceIdentifiers("user_b") { true }
+        assertEquals(0, readerCalls)
+        assertEquals(setOf("attribution", "advertising"), store.loadMetadata().localDeniedPurposesFor("user_b"))
+
+        restartedManager.setConsent("user_b", AppActorIntegrationConsentPurpose.Attribution, AppActorIntegrationConsentDecision.Granted) { true }
+        restartedManager.setConsent("user_b", AppActorIntegrationConsentPurpose.Advertising, AppActorIntegrationConsentDecision.Granted) { true }
+        assertTrue(store.loadMetadata().localDeniedPurposesFor("user_b").isEmpty())
+        restartedManager.setIdentifier("user_b", AppActorIntegrationIdentifier.AppsFlyerId, "af_b") { true }
+        restartedManager.collectDeviceIdentifiers("user_b") { true }
+        assertEquals(1, readerCalls)
     }
 
     private fun assertThrowsInvalid(block: () -> Unit) {

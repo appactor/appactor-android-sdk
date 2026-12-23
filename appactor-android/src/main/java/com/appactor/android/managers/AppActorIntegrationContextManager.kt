@@ -112,7 +112,7 @@ internal class AppActorIntegrationContextManager(
 
         // Local denial takes effect immediately so queued/future writes for this purpose are blocked.
         if (decision == AppActorIntegrationConsentDecision.Denied) {
-            meta = meta.copy(localDeniedPurposes = meta.localDeniedPurposes + purpose.wireValue)
+            meta = meta.withAddedLocalDeniedPurposes(appUserId, setOf(purpose.wireValue))
             store.saveMetadata(meta)
             removeSupersededForDenial(appUserId, purpose)
         }
@@ -215,7 +215,7 @@ internal class AppActorIntegrationContextManager(
 
             val commands = mutableListOf<AppActorPendingIntegrationCommand>()
             for ((identifier, value) in validated) {
-                val consent = requireGrantedConsent(meta, identifier.purpose, identifier.wireValue)
+                val consent = requireGrantedConsent(meta, appUserId, identifier.purpose, identifier.wireValue)
                 val seq = nextClientSeq(meta)
                 meta = meta.copy(nextClientSeq = seq)
                 val scopeKind = identifier.scopeKind
@@ -446,7 +446,6 @@ internal class AppActorIntegrationContextManager(
         }
         if (meta.sessionId != null ||
             meta.consents.isNotEmpty() ||
-            meta.localDeniedPurposes.isNotEmpty() ||
             meta.identifierVersions.isNotEmpty() ||
             store.loadActiveProof() != null
         ) {
@@ -477,9 +476,6 @@ internal class AppActorIntegrationContextManager(
             return@withLock null
         }
         if (sessionId == null || sessionUser != appUserId || installId == null || proof == null) {
-            if (sessionId == null && (sessionUser == null || sessionUser == appUserId) && meta.localDeniedPurposes.isNotEmpty()) {
-                runCatching { store.saveMetadata(meta.copy(localDeniedPurposes = emptySet())) }
-            }
             return@withLock null
         }
 
@@ -498,7 +494,6 @@ internal class AppActorIntegrationContextManager(
                 sessionEnvironment = null,
                 contextSeeded = false,
                 consents = emptyMap(),
-                localDeniedPurposes = emptySet(),
                 identifierVersions = emptyMap(),
                 narrowingSession = if (keepNarrowing) {
                     AppActorIntegrationNarrowingSessionMetadata(
@@ -872,7 +867,7 @@ internal class AppActorIntegrationContextManager(
     ) {
         val state = fetchContextWithRetries(session, isIdentityCurrent)
         ensureActive(isIdentityCurrent)
-        applyContextState(state)
+        applyContextState(session.appUserId, state)
     }
 
     private suspend fun fetchContextWithRetries(
@@ -978,9 +973,10 @@ internal class AppActorIntegrationContextManager(
                     completedIds += item.operationId
                     if (shouldMutateMetadata) {
                         val attempted = commandsByOperationId[item.operationId]
-                        val allowClearLocalDenial = attempted?.kind == KIND_SET_CONSENT &&
+                        val allowClearLocalDenial = !narrowing &&
+                            attempted?.kind == KIND_SET_CONSENT &&
                             attempted.decision == DECISION_GRANTED
-                        meta = applySucceededItem(meta, item, allowClearLocalDenial)
+                        meta = applySucceededItem(meta, appUserId, item, allowClearLocalDenial)
                         metadataChanged = true
                     }
                 }
@@ -992,10 +988,11 @@ internal class AppActorIntegrationContextManager(
                                 item.currentConsent?.let { snapshot ->
                                     val purpose = item.purpose
                                     if (purpose != null) {
-                                        // Never clear localDeniedPurposes on a conflict snapshot;
+                                        // Never clear localDeniedPurposesByUser on a conflict snapshot;
                                         // only an explicit confirmed setConsent(Granted) clears it.
                                         meta = applyConsentSnapshot(
                                             meta = meta,
+                                            appUserId = appUserId,
                                             purpose = purpose,
                                             snapshot = snapshot,
                                             allowClearLocalDenial = false,
@@ -1048,7 +1045,7 @@ internal class AppActorIntegrationContextManager(
                         }
                         else -> {
                             if (shouldMutateMetadata) {
-                                meta = applyConsentRejection(meta, item, invalidatedPurposes)
+                                meta = applyConsentRejection(meta, appUserId, item, invalidatedPurposes)
                                 metadataChanged = true
                             }
                             if (firstError == null) {
@@ -1062,7 +1059,7 @@ internal class AppActorIntegrationContextManager(
                 STATUS_REJECTED -> {
                     completedIds += item.operationId
                     if (shouldMutateMetadata) {
-                        meta = applyConsentRejection(meta, item, invalidatedPurposes)
+                        meta = applyConsentRejection(meta, appUserId, item, invalidatedPurposes)
                         metadataChanged = true
                     }
                     if (firstError == null) {
@@ -1162,7 +1159,10 @@ internal class AppActorIntegrationContextManager(
         }
     }
 
-    private fun applyContextState(state: AppActorIntegrationContextStateDTO) {
+    private fun applyContextState(
+        appUserId: String,
+        state: AppActorIntegrationContextStateDTO,
+    ) {
         val current = store.loadMetadata()
         val nextConsents = state.consents.mapValues { (_, dto) ->
             AppActorIntegrationConsentRecord(
@@ -1174,8 +1174,7 @@ internal class AppActorIntegrationContextManager(
         val serverDenied = nextConsents.entries
             .filter { (_, record) -> record.decision == DECISION_DENIED }
             .mapTo(mutableSetOf()) { (purpose, _) -> purpose }
-        // Only add server-denied purposes here; stale GET responses must never erase local denials.
-        val nextDenied = current.localDeniedPurposes + serverDenied
+        // Only add server-denied purposes for this user; stale GET responses must never erase local denials.
         val nextVersions = state.identifiers.associate { item ->
             versionKey(item.scopeKind, item.key) to AppActorIntegrationIdentifierVersionRecord(
                 scopeKind = item.scopeKind,
@@ -1190,14 +1189,14 @@ internal class AppActorIntegrationContextManager(
             current.copy(
                 contextSeeded = true,
                 consents = nextConsents,
-                localDeniedPurposes = nextDenied,
                 identifierVersions = nextVersions,
-            ),
+            ).withAddedLocalDeniedPurposes(appUserId, serverDenied),
         )
     }
 
     private fun applySucceededItem(
         meta: AppActorIntegrationContextMetadata,
+        appUserId: String,
         item: AppActorIntegrationContextItemResultDTO,
         allowClearLocalDenial: Boolean = false,
     ): AppActorIntegrationContextMetadata {
@@ -1205,7 +1204,7 @@ internal class AppActorIntegrationContextManager(
             KIND_SET_CONSENT -> {
                 val purpose = item.purpose ?: return meta
                 val snapshot = item.currentConsent ?: return meta
-                applyConsentSnapshot(meta, purpose, snapshot, allowClearLocalDenial = allowClearLocalDenial)
+                applyConsentSnapshot(meta, appUserId, purpose, snapshot, allowClearLocalDenial = allowClearLocalDenial)
             }
             KIND_SET_IDENTIFIER, KIND_CLEAR_IDENTIFIER -> {
                 val key = item.key ?: return meta
@@ -1232,6 +1231,7 @@ internal class AppActorIntegrationContextManager(
 
     private fun applyConsentRejection(
         meta: AppActorIntegrationContextMetadata,
+        appUserId: String,
         item: AppActorIntegrationContextItemResultDTO,
         invalidatedPurposes: MutableSet<String>,
     ): AppActorIntegrationContextMetadata {
@@ -1241,8 +1241,8 @@ internal class AppActorIntegrationContextManager(
                 invalidatedPurposes += purpose
                 val snapshot = item.currentConsent
                 if (snapshot != null) {
-                    val updated = applyConsentSnapshot(meta, purpose, snapshot)
-                    updated.copy(localDeniedPurposes = updated.localDeniedPurposes + purpose)
+                    applyConsentSnapshot(meta, appUserId, purpose, snapshot)
+                        .withAddedLocalDeniedPurposes(appUserId, setOf(purpose))
                 } else {
                     val existing = meta.consents[purpose]
                     meta.copy(
@@ -1253,15 +1253,14 @@ internal class AppActorIntegrationContextManager(
                                 version = item.currentConsentVersion ?: existing?.version ?: 0,
                             )
                         ),
-                        localDeniedPurposes = meta.localDeniedPurposes + purpose,
-                    )
+                    ).withAddedLocalDeniedPurposes(appUserId, setOf(purpose))
                 }
             }
             REASON_CONSENT_UNKNOWN -> {
                 invalidatedPurposes += purpose
                 val snapshot = item.currentConsent
                 if (snapshot != null && snapshot.decision != DECISION_GRANTED) {
-                    applyConsentSnapshot(meta, purpose, snapshot)
+                    applyConsentSnapshot(meta, appUserId, purpose, snapshot)
                 } else {
                     meta.copy(consents = meta.consents - purpose)
                 }
@@ -1274,7 +1273,6 @@ internal class AppActorIntegrationContextManager(
         runCatching { store.saveActiveProof(null) }
         if (meta.sessionId != null ||
             meta.consents.isNotEmpty() ||
-            meta.localDeniedPurposes.isNotEmpty() ||
             meta.identifierVersions.isNotEmpty()
         ) {
             runCatching {
@@ -1285,7 +1283,6 @@ internal class AppActorIntegrationContextManager(
                         sessionEnvironment = null,
                         contextSeeded = false,
                         consents = emptyMap(),
-                        localDeniedPurposes = emptySet(),
                         identifierVersions = emptyMap(),
                     ),
                 )
@@ -1295,16 +1292,12 @@ internal class AppActorIntegrationContextManager(
 
     private fun applyConsentSnapshot(
         meta: AppActorIntegrationContextMetadata,
+        appUserId: String,
         purpose: String,
         snapshot: AppActorIntegrationConsentSnapshotDTO,
         allowClearLocalDenial: Boolean = false,
     ): AppActorIntegrationContextMetadata {
-        val nextDenied = when (snapshot.decision) {
-            DECISION_GRANTED -> if (allowClearLocalDenial) meta.localDeniedPurposes - purpose else meta.localDeniedPurposes
-            DECISION_DENIED -> meta.localDeniedPurposes + purpose
-            else -> meta.localDeniedPurposes
-        }
-        return meta.copy(
+        val updated = meta.copy(
             consents = meta.consents + (
                 purpose to AppActorIntegrationConsentRecord(
                     decision = snapshot.decision,
@@ -1312,8 +1305,16 @@ internal class AppActorIntegrationContextManager(
                     version = snapshot.version,
                 )
             ),
-            localDeniedPurposes = nextDenied,
         )
+        return when (snapshot.decision) {
+            DECISION_GRANTED -> if (allowClearLocalDenial) {
+                updated.withRemovedLocalDeniedPurpose(appUserId, purpose)
+            } else {
+                updated
+            }
+            DECISION_DENIED -> updated.withAddedLocalDeniedPurposes(appUserId, setOf(purpose))
+            else -> updated
+        }
     }
 
     private fun clearActiveSessionLocked(
@@ -1331,7 +1332,6 @@ internal class AppActorIntegrationContextManager(
                 sessionEnvironment = null,
                 contextSeeded = false,
                 consents = emptyMap(),
-                localDeniedPurposes = emptySet(),
                 identifierVersions = emptyMap(),
             ),
         )
@@ -1346,10 +1346,11 @@ internal class AppActorIntegrationContextManager(
 
     private fun requireGrantedConsent(
         meta: AppActorIntegrationContextMetadata,
+        appUserId: String,
         purpose: AppActorIntegrationConsentPurpose,
         identifierKey: String,
     ): AppActorIntegrationConsentRecord {
-        if (purpose.wireValue in meta.localDeniedPurposes) {
+        if (purpose.wireValue in meta.localDeniedPurposesFor(appUserId)) {
             throw AppActorError.InvalidConfiguration(
                 "Integration consent for '${purpose.wireValue}' is denied; cannot set '$identifierKey'.",
             )
@@ -1376,7 +1377,7 @@ internal class AppActorIntegrationContextManager(
         appUserId: String,
     ): Boolean {
         val advertising = AppActorIntegrationConsentPurpose.Advertising.wireValue
-        if (advertising in meta.localDeniedPurposes) return false
+        if (advertising in meta.localDeniedPurposesFor(appUserId)) return false
         if (meta.sessionId == null ||
             meta.sessionAppUserId != appUserId ||
             meta.sessionEnvironment != environment.wireValue ||
