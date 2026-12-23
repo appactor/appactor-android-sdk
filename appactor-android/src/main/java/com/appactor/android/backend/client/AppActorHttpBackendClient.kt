@@ -994,7 +994,9 @@ internal class AppActorHttpBackendClient(
         statusCode == 409 && this?.error?.message?.contains(message, ignoreCase = true) == true
 
     private fun RawBackendResponse.isReplayedNonce(): Boolean =
-        statusCode == 409 && parseErrorEnvelope(rawBody).isConflict(statusCode, "nonce has already been used")
+        signatureVerified &&
+            statusCode == 409 &&
+            parseErrorEnvelope(rawBody).isConflict(statusCode, "nonce has already been used")
 
     private fun extractBodyStickyToken(decoded: Any?): String? {
         return when (decoded) {
@@ -1057,4 +1059,8 @@ private data class RawBackendResponse(
     val remoteConfigRequiresUserContext: Boolean?,
     val experimentStickyToken: String?,
     val experimentStickyAction: AppActorExperimentStickyAction?,
-)
+) {
+    override fun toString(): String {
+        return "RawBackendResponse(statusCode=$statusCode, requestId=$requestId, signatureVerified=$signatureVerified, rawBody=<redacted>)"
+    }
+}

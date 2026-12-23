@@ -21,7 +21,7 @@
     {
       "method": "set_integration_consent",
       "payload": {
-        "purpose": "analytics_identity",
+        "purpose": "attribution",
         "decision": "granted"
       }
     },

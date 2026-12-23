@@ -116,6 +116,8 @@ internal class AppActorRuntimeFactory(
 
         identityStore.installId
         val previousUser = identityStore.currentAppUserId
+        var freshlyMintedAnonymousAppUserId: String? = null
+        identityStore.onAnonymousAppUserMinted = { minted -> freshlyMintedAnonymousAppUserId = minted }
         identityStore.resolveAppUserId(configuration.appUserId)
         identityStore.clearLegacyIdentityState()
 
@@ -219,7 +221,9 @@ internal class AppActorRuntimeFactory(
                 configurationEnvironment = configuration.environment,
             ),
             deviceIdentifierCollector = AppActorDeviceIdentifierCollector(configuration.applicationContext),
+            initialFreshlyMintedAnonymousAppUserId = freshlyMintedAnonymousAppUserId,
         )
+        identityStore.onAnonymousAppUserMinted = integrationContextManager::markFreshlyMintedAnonymousUser
         val cachedCustomerInfo = identityStore.currentAppUserId
             ?.let(customerManager::cachedInfo)
             ?: AppActorCustomerInfo.empty

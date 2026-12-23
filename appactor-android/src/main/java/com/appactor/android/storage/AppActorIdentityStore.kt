@@ -187,6 +187,7 @@ internal class AppActorSharedPrefsIdentityStore(
     }
 
     internal var onIdentityChanged: (() -> Unit)? = null
+    internal var onAnonymousAppUserMinted: ((String) -> Unit)? = null
 
     override fun newAnonymousAppUserId(): String = synchronized(WRITE_LOCK) {
         val generated = "$ANONYMOUS_APP_USER_ID_PREFIX${UUID.randomUUID()}".lowercase()
@@ -197,6 +198,7 @@ internal class AppActorSharedPrefsIdentityStore(
             .remove(KEY_LAST_REQUEST_ID)
             .apply()
         if (legacyDiskPurgePending) purgeLegacyInstallReferrer(logFailure = false)
+        onAnonymousAppUserMinted?.invoke(generated)
         onIdentityChanged?.invoke()
         generated
     }

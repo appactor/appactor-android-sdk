@@ -6,9 +6,12 @@ import com.appactor.android.cache.AppActorCacheResource
 import com.appactor.android.models.AppActorError
 import com.google.crypto.tink.Aead
 import com.google.crypto.tink.KeyTemplates
+import com.google.crypto.tink.KeysetHandle
 import com.google.crypto.tink.RegistryConfiguration
 import com.google.crypto.tink.aead.AeadConfig
-import com.google.crypto.tink.integration.android.AndroidKeysetManager
+import com.google.crypto.tink.integration.android.AndroidKeystoreKmsClient
+import com.google.crypto.tink.integration.android.SharedPrefKeysetReader
+import com.google.crypto.tink.integration.android.SharedPrefKeysetWriter
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import java.io.File
@@ -61,6 +64,7 @@ internal data class AppActorPendingIntegrationCommand(
     val appUserId: String,
     val installId: String,
     val environment: String,
+    val sessionId: String? = null,
     val scopeKind: String? = null,
     val scopeId: String? = null,
     val key: String? = null,
@@ -280,19 +284,36 @@ internal class AppActorEncryptedIntegrationContextStore(
         const val KEY_PENDING_QUEUE_CT = "integration_pending_queue_ct"
         const val KEY_NARROWING_QUEUE_CT = "integration_narrowing_queue_ct"
 
-        fun defaultKeystoreAead(context: Context, apiKey: String): Aead {
+        val KEYSET_LOCK = Any()
+
+        fun defaultKeystoreAead(context: Context, apiKey: String): Aead = synchronized(KEYSET_LOCK) {
             val scope = AppActorCacheResource.apiKeyScopeHash(apiKey)
             AeadConfig.register()
-            val keysetHandle = AndroidKeysetManager.Builder()
-                .withSharedPref(
-                    context,
-                    "appactor_integration_keyset_$scope",
-                    "appactor_integration_keyset_prefs_$scope",
+            val keysetName = "appactor_integration_keyset_$scope"
+            val prefFileName = "appactor_integration_keyset_prefs_$scope"
+            val masterKeyUri = "android-keystore://appactor_integration_master_key_$scope"
+            val prefs = context.getSharedPreferences(prefFileName, Context.MODE_PRIVATE)
+            val keysetExists = prefs.contains(keysetName)
+            // Require a verified Android Keystore master key and read/write the encrypted keyset
+            // directly so Tink can never silently fall back to plaintext keyset storage.
+            val masterAead = if (keysetExists) {
+                AndroidKeystoreKmsClient().getAead(masterKeyUri)
+            } else {
+                AndroidKeystoreKmsClient.getOrGenerateNewAeadKey(masterKeyUri)
+            }
+            val keysetHandle = if (keysetExists) {
+                KeysetHandle.read(
+                    SharedPrefKeysetReader(context, keysetName, prefFileName),
+                    masterAead,
                 )
-                .withKeyTemplate(KeyTemplates.get("AES256_GCM"))
-                .withMasterKeyUri("android-keystore://appactor_integration_master_key_$scope")
-                .build()
-                .keysetHandle
+            } else {
+                KeysetHandle.generateNew(KeyTemplates.get("AES256_GCM")).also { handle ->
+                    handle.write(
+                        SharedPrefKeysetWriter(context, keysetName, prefFileName),
+                        masterAead,
+                    )
+                }
+            }
             return keysetHandle.getPrimitive(RegistryConfiguration.get(), Aead::class.java)
         }
     }

@@ -8,15 +8,20 @@ import com.appactor.android.backend.client.AppActorBackendException
 import com.appactor.android.backend.client.AppActorExperimentStickyAction
 import com.appactor.android.backend.client.AppActorExperimentStickyHeader
 import com.appactor.android.backend.client.AppActorHttpBackendClient
+import com.appactor.android.backend.client.AppActorResponseSignatureVerifier
 import com.appactor.android.backend.client.toAppActorError
 import com.appactor.android.backend.dto.AppActorAttributesPatchRequestDTO
 import com.appactor.android.backend.dto.AppActorExperimentExposureRequestDTO
 import com.appactor.android.backend.dto.AppActorIdentifyRequestDTO
+import com.appactor.android.backend.dto.AppActorIntegrationSessionRequestDTO
 import com.appactor.android.backend.dto.AppActorGoogleReceiptRequestDTO
 import com.appactor.android.backend.dto.AppActorLoginRequestDTO
 import com.appactor.android.models.AppActorConfiguration
 import com.appactor.android.models.AppActorError
 import com.appactor.android.models.AppActorPlatformInfo
+import io.mockk.every
+import io.mockk.mockkObject
+import io.mockk.unmockkObject
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.Interceptor
@@ -420,31 +425,83 @@ class AppActorHttpBackendClientTests {
     @Test
     fun `a 409 for a replayed nonce is sent again once with a fresh nonce`() = runBlocking {
         val nonces = mutableListOf<String?>()
+        mockkObject(AppActorResponseSignatureVerifier)
+        try {
+            every {
+                AppActorResponseSignatureVerifier.verifyWithClockCalibration(
+                    any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(),
+                )
+            } returns AppActorResponseSignatureVerifier.VerificationResult.Success
+            val client = backendClient(
+                okHttpClient = OkHttpClient.Builder()
+                    .addInterceptor { chain ->
+                        nonces += chain.request().header("X-AppActor-Nonce")
+                        if (nonces.size == 1) {
+                            response(
+                                chain = chain,
+                                code = 409,
+                                body = """{"error":{"code":"CONFLICT","message":"Response signing nonce has already been used."}}""",
+                            )
+                        } else {
+                            response(chain = chain, code = 204, body = "")
+                        }
+                    }
+                    .build(),
+                options = AppActorConfiguration.Options(
+                    verifyResponseSignatures = true,
+                    requireResponseSignatures = true,
+                ),
+            )
+
+            client.deleteUserAttribute(appUserId = "user_android_123", key = "tier")
+
+            assertEquals(2, nonces.size)
+            assertTrue(nonces[0] != nonces[1])
+        } finally {
+            unmockkObject(AppActorResponseSignatureVerifier)
+        }
+    }
+
+    @Test
+    fun `an unverified 409 for a replayed nonce is never retried`() = runBlocking {
+        val deleteNonces = mutableListOf<String?>()
+        val sessionNonces = mutableListOf<String?>()
         val client = backendClient(
             okHttpClient = OkHttpClient.Builder()
                 .addInterceptor { chain ->
-                    nonces += chain.request().header("X-AppActor-Nonce")
-                    if (nonces.size == 1) {
-                        response(
-                            chain = chain,
-                            code = 409,
-                            body = """{"error":{"code":"CONFLICT","message":"Response signing nonce has already been used."}}""",
-                        )
+                    val nonce = chain.request().header("X-AppActor-Nonce")
+                    if (chain.request().url.encodedPath.endsWith("/integration-context/sessions")) {
+                        sessionNonces += nonce
                     } else {
-                        response(chain = chain, code = 204, body = "")
+                        deleteNonces += nonce
                     }
+                    response(
+                        chain = chain,
+                        code = 409,
+                        body = """{"error":{"code":"CONFLICT","message":"Response signing nonce has already been used."}}""",
+                    )
                 }
                 .build(),
             options = AppActorConfiguration.Options(
-                verifyResponseSignatures = false,
+                verifyResponseSignatures = true,
                 requireResponseSignatures = false,
             ),
         )
 
-        client.deleteUserAttribute(appUserId = "user_android_123", key = "tier")
+        val deleteError = runCatching {
+            client.deleteUserAttribute(appUserId = "user_android_123", key = "tier")
+        }.exceptionOrNull()
+        val sessionError = runCatching {
+            client.createIntegrationSession(
+                appUserId = "user_android_123",
+                request = AppActorIntegrationSessionRequestDTO(installId = "inst_1", environment = "production"),
+            )
+        }.exceptionOrNull()
 
-        assertEquals(2, nonces.size)
-        assertTrue(nonces[0] != nonces[1])
+        assertTrue(deleteError is AppActorBackendException.Http && deleteError.statusCode == 409)
+        assertTrue(sessionError is AppActorBackendException.Http && sessionError.statusCode == 409)
+        assertEquals(1, deleteNonces.size)
+        assertEquals(1, sessionNonces.size)
     }
 
     @Test

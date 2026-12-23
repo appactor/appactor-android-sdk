@@ -594,7 +594,7 @@ class PluginRequestRouterTests {
             coVerify(exactly = 1) { AppActor.setPhoneNumber(null) }
             coVerify(exactly = 1) {
                 AppActor.setIntegrationConsent(
-                    AppActorIntegrationConsentPurpose.AnalyticsIdentity,
+                    AppActorIntegrationConsentPurpose.Attribution,
                     AppActorIntegrationConsentDecision.Granted,
                 )
             }
@@ -793,6 +793,32 @@ class PluginRequestRouterTests {
             """{"purpose":"attribution","decision":"unknown"}""",
         )
         assertEquals(PluginError.DECODING_FAILED, (badConsent as PluginResult.Error).error.code)
+    }
+
+    @Test
+    fun `integration backend conflicts map to 2007 while local validation stays 2003`() = runBlocking {
+        mockkObject(AppActor)
+        try {
+            coEvery {
+                AppActor.setIntegrationIdentifier(AppActorIntegrationIdentifier.AppsFlyerId, "af_1")
+            } throws AppActorError.Server("Integration command rejected (consent_denied) for 'appsflyer_id'.")
+            val backendResult = PluginRequestRouter.route(
+                "set_integration_identifier",
+                """{"identifier":"appsflyer_id","value":"af_1"}""",
+            )
+            assertEquals(PluginError.SDK_SERVER, (backendResult as PluginResult.Error).error.code)
+
+            coEvery {
+                AppActor.setIntegrationIdentifier(AppActorIntegrationIdentifier.AppsFlyerId, "af_2")
+            } throws AppActorError.InvalidConfiguration("Integration consent for 'attribution' is 'unknown'.")
+            val localResult = PluginRequestRouter.route(
+                "set_integration_identifier",
+                """{"identifier":"appsflyer_id","value":"af_2"}""",
+            )
+            assertEquals(PluginError.SDK_VALIDATION, (localResult as PluginResult.Error).error.code)
+        } finally {
+            unmockkObject(AppActor)
+        }
     }
 
     @Test

@@ -655,7 +655,13 @@ public object AppActor {
             val (callbacks, newAppUserId, logoutDispatch) = try {
                 flushOutgoingUserAttributes(currentRuntime, currentAppUserId)
                 currentRuntime.paymentProcessor.drainAll(notifyPermanentRejections = false)
-                val logoutDispatch = currentRuntime.integrationContextManager.beginLogOut(currentAppUserId)
+                val logoutDispatch = try {
+                    currentRuntime.integrationContextManager.beginLogOut(currentAppUserId)
+                } catch (throwable: Throwable) {
+                    throwIfCancellation(throwable)
+                    AppActorLogger.warn("Integration logout cleanup failed; continuing local logout.")
+                    null
+                }
                 currentRuntime.customerManager.clearCache(currentAppUserId)
                 currentRuntime.remoteConfigManager.clearCache(currentAppUserId)
                 currentRuntime.experimentManager.clearCache(currentAppUserId)
@@ -1923,6 +1929,9 @@ public object AppActor {
         info: AppActorCustomerInfo,
     ) {
         currentRuntime.identityStore.setLastRequestId(info.requestId)
+        if (!info.isComputedOffline && info != AppActorCustomerInfo.empty) {
+            info.appUserId?.let(currentRuntime.integrationContextManager::clearFreshlyMintedAnonymousUser)
+        }
     }
 
     private fun runtimeIfCurrentLocked(snapshot: AppActorOperationSnapshot): AppActorRuntimeState? =

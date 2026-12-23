@@ -44,14 +44,31 @@ internal class AppActorIntegrationContextManager(
     private val delayMs: suspend (Long) -> Unit = { delay(it) },
     private val jitterMillis: (Long) -> Long = { max -> if (max <= 0L) 0L else Random.nextLong(0L, max) },
     private val nowProvider: () -> Date = { Date() },
+    initialFreshlyMintedAnonymousAppUserId: String? = null,
 ) {
     private val mutex = Mutex()
 
     @Volatile
     private var wiped: Boolean = false
 
+    @Volatile
+    private var freshlyMintedAnonymousAppUserId: String? =
+        initialFreshlyMintedAnonymousAppUserId?.takeIf(::isAnonymousAppUserId)
+
     val cachedInstallId: String?
         get() = if (wiped) null else store.cachedInstallId
+
+    internal fun markFreshlyMintedAnonymousUser(appUserId: String) {
+        if (!wiped && isAnonymousAppUserId(appUserId)) {
+            freshlyMintedAnonymousAppUserId = appUserId
+        }
+    }
+
+    internal fun clearFreshlyMintedAnonymousUser(appUserId: String?) {
+        if (appUserId == null || freshlyMintedAnonymousAppUserId == appUserId) {
+            freshlyMintedAnonymousAppUserId = null
+        }
+    }
 
     internal data class LogoutDispatch(
         val appUserId: String,
@@ -59,7 +76,11 @@ internal class AppActorIntegrationContextManager(
         val sessionId: String,
         val installProof: String,
         val keepNarrowingRecord: Boolean,
-    )
+    ) {
+        override fun toString(): String {
+            return "LogoutDispatch(appUserId=$appUserId, installId=$installId, sessionId=$sessionId, installProof=<redacted>, keepNarrowingRecord=$keepNarrowingRecord)"
+        }
+    }
 
     private data class ActiveSession(
         val appUserId: String,
@@ -67,6 +88,17 @@ internal class AppActorIntegrationContextManager(
         val sessionId: String,
         val environment: String,
         val installProof: String,
+    ) {
+        override fun toString(): String {
+            return "ActiveSession(appUserId=$appUserId, installId=$installId, sessionId=$sessionId, environment=$environment, installProof=<redacted>)"
+        }
+    }
+
+    private data class ClearTargetKey(
+        val appUserId: String,
+        val installId: String,
+        val scopeKind: String?,
+        val key: String?,
     )
 
     suspend fun setConsent(
@@ -104,6 +136,7 @@ internal class AppActorIntegrationContextManager(
                     appUserId = appUserId,
                     installId = narrowing.installId,
                     environment = environment.wireValue,
+                    sessionId = narrowing.sessionId,
                     purpose = purpose.wireValue,
                     decision = decision.wireValue,
                     policyVersion = AppActorIntegrationValidation.POLICY_VERSION,
@@ -131,6 +164,7 @@ internal class AppActorIntegrationContextManager(
             appUserId = appUserId,
             installId = session.installId,
             environment = session.environment,
+            sessionId = session.sessionId,
             purpose = purpose.wireValue,
             decision = decision.wireValue,
             policyVersion = AppActorIntegrationValidation.POLICY_VERSION,
@@ -196,6 +230,7 @@ internal class AppActorIntegrationContextManager(
                     appUserId = appUserId,
                     installId = session.installId,
                     environment = session.environment,
+                    sessionId = session.sessionId,
                     scopeKind = scopeKind.wireValue,
                     scopeId = scopeId,
                     key = identifier.wireValue,
@@ -253,6 +288,7 @@ internal class AppActorIntegrationContextManager(
                     appUserId = appUserId,
                     installId = narrowing.installId,
                     environment = environment.wireValue,
+                    sessionId = narrowing.sessionId,
                     scopeKind = scopeKind.wireValue,
                     scopeId = if (scopeKind == AppActorIntegrationIdentifierScope.Install) narrowing.installId else null,
                     key = identifier.wireValue,
@@ -285,6 +321,7 @@ internal class AppActorIntegrationContextManager(
             appUserId = appUserId,
             installId = session.installId,
             environment = session.environment,
+            sessionId = session.sessionId,
             scopeKind = scopeKind.wireValue,
             scopeId = if (scopeKind == AppActorIntegrationIdentifierScope.Install) session.installId else null,
             key = identifier.wireValue,
@@ -342,6 +379,7 @@ internal class AppActorIntegrationContextManager(
                         appUserId = appUserId,
                         installId = installId,
                         environment = environment.wireValue,
+                        sessionId = sessionId,
                         scopeKind = AppActorIntegrationIdentifierScope.Install.wireValue,
                         scopeId = installId,
                         key = AppActorIntegrationValidation.GPS_ADID_KEY,
@@ -379,6 +417,10 @@ internal class AppActorIntegrationContextManager(
         val isPromotion = isAnonymousAppUserId(previousAppUserId)
         val userChanged = previousAppUserId != newAppUserId
         if (!isPromotion && !userChanged) return@withLock
+        clearFreshlyMintedAnonymousUser(previousAppUserId)
+        if (userChanged) {
+            clearFreshlyMintedAnonymousUser(newAppUserId)
+        }
         if (meta.sessionId != null || meta.consents.isNotEmpty() || store.loadActiveProof() != null) {
             clearActiveSessionLocked(meta, dropPendingForUser = previousAppUserId)
         }
@@ -386,56 +428,80 @@ internal class AppActorIntegrationContextManager(
 
     suspend fun beginLogOut(appUserId: String): LogoutDispatch? = mutex.withLock {
         if (wiped) return@withLock null
-        val meta = store.loadMetadata()
+        clearFreshlyMintedAnonymousUser(appUserId)
+        val meta = try {
+            store.loadMetadata()
+        } catch (throwable: Throwable) {
+            throwIfCancellation(throwable)
+            runCatching { store.saveActiveProof(null) }
+            AppActorLogger.warn("Integration metadata unreadable during logOut; continuing local logout.")
+            return@withLock null
+        }
         val sessionId = meta.sessionId
         val sessionUser = meta.sessionAppUserId
         val installId = store.cachedInstallId
-        val proof = store.loadActiveProof()
+        val proof = try {
+            store.loadActiveProof()
+        } catch (throwable: Throwable) {
+            throwIfCancellation(throwable)
+            invalidateActiveSessionBestEffort(meta)
+            AppActorLogger.warn("Integration proof unreadable during logOut; continuing local logout.")
+            return@withLock null
+        }
         if (sessionId == null || sessionUser != appUserId || installId == null || proof == null) {
             return@withLock null
         }
 
-        val pendingQueue = store.loadPendingQueue()
-        val narrowingCommands = pendingQueue.filter { it.appUserId == appUserId && it.isNarrowingEligible }
-        val remainingQueue = pendingQueue.filterNot { it.appUserId == appUserId }
-        store.savePendingQueue(remainingQueue)
+        try {
+            val pendingQueue = store.loadPendingQueue()
+            val narrowingCommands = pendingQueue
+                .filter { it.appUserId == appUserId && it.isNarrowingEligible }
+                .map { it.copy(sessionId = it.sessionId ?: sessionId) }
+            val remainingQueue = pendingQueue.filterNot { it.appUserId == appUserId }
+            store.savePendingQueue(remainingQueue)
 
-        val keepNarrowing = narrowingCommands.isNotEmpty()
-        val nextMetadata = meta.copy(
-            sessionId = null,
-            sessionAppUserId = null,
-            sessionEnvironment = null,
-            contextSeeded = false,
-            consents = emptyMap(),
-            localDeniedPurposes = emptySet(),
-            identifierVersions = emptyMap(),
-            narrowingSession = if (keepNarrowing) {
-                AppActorIntegrationNarrowingSessionMetadata(
-                    appUserId = appUserId,
-                    installId = installId,
-                    sessionId = sessionId,
-                )
+            val keepNarrowing = narrowingCommands.isNotEmpty()
+            val nextMetadata = meta.copy(
+                sessionId = null,
+                sessionAppUserId = null,
+                sessionEnvironment = null,
+                contextSeeded = false,
+                consents = emptyMap(),
+                localDeniedPurposes = emptySet(),
+                identifierVersions = emptyMap(),
+                narrowingSession = if (keepNarrowing) {
+                    AppActorIntegrationNarrowingSessionMetadata(
+                        appUserId = appUserId,
+                        installId = installId,
+                        sessionId = sessionId,
+                    )
+                } else {
+                    null
+                },
+            )
+            store.saveActiveProof(null)
+            if (keepNarrowing) {
+                store.saveNarrowingProof(proof)
+                store.saveNarrowingQueue(narrowingCommands)
             } else {
-                null
-            },
-        )
-        store.saveActiveProof(null)
-        if (keepNarrowing) {
-            store.saveNarrowingProof(proof)
-            store.saveNarrowingQueue(narrowingCommands)
-        } else {
-            store.saveNarrowingProof(null)
-            store.saveNarrowingQueue(emptyList())
-        }
-        store.saveMetadata(nextMetadata)
+                store.saveNarrowingProof(null)
+                store.saveNarrowingQueue(emptyList())
+            }
+            store.saveMetadata(nextMetadata)
 
-        LogoutDispatch(
-            appUserId = appUserId,
-            installId = installId,
-            sessionId = sessionId,
-            installProof = proof,
-            keepNarrowingRecord = keepNarrowing,
-        )
+            LogoutDispatch(
+                appUserId = appUserId,
+                installId = installId,
+                sessionId = sessionId,
+                installProof = proof,
+                keepNarrowingRecord = keepNarrowing,
+            )
+        } catch (throwable: Throwable) {
+            throwIfCancellation(throwable)
+            invalidateActiveSessionBestEffort(meta)
+            AppActorLogger.warn("Integration queue cleanup failed during logOut; continuing local logout.")
+            null
+        }
     }
 
     suspend fun sendLogoutIfNeeded(dispatch: LogoutDispatch?) {
@@ -449,14 +515,22 @@ internal class AppActorIntegrationContextManager(
                 ),
                 installProof = dispatch.installProof,
             )
+            if (dispatch.keepNarrowingRecord && !wiped) {
+                flushNarrowingQueueIfNeeded()
+            }
         } catch (throwable: Throwable) {
             throwIfCancellation(throwable)
             AppActorLogger.warn("Integration session logout request failed; local logout continues.")
         }
     }
 
+    suspend fun flushNarrowingQueueIfNeeded() = mutex.withLock {
+        flushNarrowingQueueLocked()
+    }
+
     suspend fun wipe() = mutex.withLock {
         wiped = true
+        freshlyMintedAnonymousAppUserId = null
         store.wipe()
     }
 
@@ -465,6 +539,8 @@ internal class AppActorIntegrationContextManager(
         isIdentityCurrent: () -> Boolean,
     ): ActiveSession {
         ensureActive(isIdentityCurrent)
+        // Drain pending logout revocations before a new session rotates and invalidates the old proof.
+        flushNarrowingQueueLocked()
         var meta = store.loadMetadata()
         val installId = store.ensureInstallId()
         val existingProof = store.loadActiveProof()
@@ -483,6 +559,8 @@ internal class AppActorIntegrationContextManager(
             if (!meta.contextSeeded) {
                 seedContextLocked(active, isIdentityCurrent)
             }
+            flushPendingQueueLocked(active, isIdentityCurrent)
+            ensureSessionStillActive(active)
             return active
         }
 
@@ -515,7 +593,165 @@ internal class AppActorIntegrationContextManager(
             installProof = sessionData.installProof,
         )
         seedContextLocked(active, isIdentityCurrent)
+        flushPendingQueueLocked(active, isIdentityCurrent)
+        ensureSessionStillActive(active)
         return active
+    }
+
+    private fun ensureSessionStillActive(session: ActiveSession) {
+        val currentMeta = store.loadMetadata()
+        if (currentMeta.sessionId != session.sessionId ||
+            currentMeta.sessionAppUserId != session.appUserId ||
+            store.loadActiveProof() == null
+        ) {
+            throw AppActorError.Server("Integration session is no longer active.")
+        }
+    }
+
+    private suspend fun flushPendingQueueLocked(
+        session: ActiveSession,
+        isIdentityCurrent: () -> Boolean,
+    ) {
+        val initialQueue = store.loadPendingQueue()
+        val matching = initialQueue.filter { cmd ->
+            cmd.appUserId == session.appUserId &&
+                cmd.installId == session.installId &&
+                cmd.environment == session.environment &&
+                cmd.sessionId == session.sessionId
+        }
+        if (matching.isEmpty()) return
+        val (_, droppedDuplicateIds) = coalescePendingClears(matching)
+        if (droppedDuplicateIds.isNotEmpty()) {
+            store.savePendingQueue(initialQueue.filterNot { it.operationId in droppedDuplicateIds })
+        }
+        val attemptedIds = mutableSetOf<String>()
+        while (true) {
+            ensureActive(isIdentityCurrent)
+            val meta = store.loadMetadata()
+            val proof = store.loadActiveProof()
+            if (meta.sessionId != session.sessionId || meta.sessionAppUserId != session.appUserId || proof == null) {
+                return
+            }
+            val nextChunk = store.loadPendingQueue()
+                .filter { cmd ->
+                    cmd.operationId !in attemptedIds &&
+                        cmd.appUserId == session.appUserId &&
+                        cmd.installId == session.installId &&
+                        cmd.environment == session.environment &&
+                        cmd.sessionId == session.sessionId
+                }
+                .let { coalescePendingClears(it).first }
+                .take(AppActorIntegrationValidation.MAX_COMMANDS_PER_BATCH)
+            if (nextChunk.isEmpty()) return
+            attemptedIds += nextChunk.map { it.operationId }
+            sendBatch(
+                appUserId = session.appUserId,
+                installId = session.installId,
+                installProof = proof,
+                commands = nextChunk,
+                narrowing = false,
+                isIdentityCurrent = isIdentityCurrent,
+                throwOnItemError = false,
+            )
+        }
+    }
+
+    private suspend fun flushNarrowingQueueLocked() {
+        if (wiped) return
+        val meta = store.loadMetadata()
+        val narrowing = meta.narrowingSession ?: return
+        val proof = try {
+            store.loadNarrowingProof()
+        } catch (throwable: Throwable) {
+            throwIfCancellation(throwable)
+            AppActorLogger.warn("Narrowing proof unreadable; preserving narrowing queue.")
+            return
+        } ?: return
+        val queue = try {
+            store.loadNarrowingQueue()
+        } catch (throwable: Throwable) {
+            throwIfCancellation(throwable)
+            AppActorLogger.warn("Narrowing queue unreadable; preserving narrowing proof and queue.")
+            return
+        }
+        if (queue.isEmpty()) {
+            // Clear only after a successful read confirms the queue is empty.
+            clearNarrowingSessionLocked()
+            return
+        }
+        val matching = queue.filter { cmd ->
+            cmd.appUserId == narrowing.appUserId &&
+                cmd.installId == narrowing.installId &&
+                cmd.sessionId == narrowing.sessionId
+        }
+        if (matching.isEmpty()) return
+        val (coalesced, droppedDuplicateIds) = coalescePendingClears(matching)
+        if (droppedDuplicateIds.isNotEmpty()) {
+            store.saveNarrowingQueue(queue.filterNot { it.operationId in droppedDuplicateIds })
+        }
+        for (chunk in coalesced.chunked(AppActorIntegrationValidation.MAX_COMMANDS_PER_BATCH)) {
+            if (wiped) return
+            try {
+                sendBatch(
+                    appUserId = narrowing.appUserId,
+                    installId = narrowing.installId,
+                    installProof = proof,
+                    commands = chunk,
+                    narrowing = true,
+                    isIdentityCurrent = { !wiped },
+                    throwOnItemError = false,
+                )
+            } catch (error: AppActorError) {
+                val http = error.cause as? AppActorBackendException.Http
+                if (http != null && http.signatureVerified && http.statusCode == 400 && http.error?.code == CODE_VALIDATION_ERROR) {
+                    val droppedIds = chunk.mapTo(mutableSetOf()) { it.operationId }
+                    val remaining = store.loadNarrowingQueue().filterNot { it.operationId in droppedIds }
+                    store.saveNarrowingQueue(remaining)
+                    if (remaining.isEmpty()) {
+                        clearNarrowingSessionLocked()
+                        return
+                    }
+                    continue
+                }
+                if (http != null && http.signatureVerified && http.statusCode == 403) {
+                    // postBatchWithRetries already cleared the revoked narrowing session.
+                    return
+                }
+                throw error
+            }
+        }
+    }
+
+    private fun coalescePendingClears(
+        commands: List<AppActorPendingIntegrationCommand>,
+    ): Pair<List<AppActorPendingIntegrationCommand>, Set<String>> {
+        val winningClearIndex = mutableMapOf<ClearTargetKey, Int>()
+        commands.forEachIndexed { index, cmd ->
+            if (cmd.kind == KIND_CLEAR_IDENTIFIER) {
+                val target = ClearTargetKey(cmd.appUserId, cmd.installId, cmd.scopeKind, cmd.key)
+                val previousIndex = winningClearIndex[target]
+                if (previousIndex == null ||
+                    (cmd.clientSeq ?: Long.MIN_VALUE) >= (commands[previousIndex].clientSeq ?: Long.MIN_VALUE)
+                ) {
+                    winningClearIndex[target] = index
+                }
+            }
+        }
+        val kept = mutableListOf<AppActorPendingIntegrationCommand>()
+        val droppedIds = mutableSetOf<String>()
+        commands.forEachIndexed { index, cmd ->
+            if (cmd.kind == KIND_CLEAR_IDENTIFIER) {
+                val target = ClearTargetKey(cmd.appUserId, cmd.installId, cmd.scopeKind, cmd.key)
+                if (winningClearIndex[target] == index) {
+                    kept += cmd
+                } else {
+                    droppedIds += cmd.operationId
+                }
+            } else {
+                kept += cmd
+            }
+        }
+        return kept to droppedIds
     }
 
     private suspend fun createSessionWithRetries(
@@ -538,8 +774,10 @@ internal class AppActorIntegrationContextManager(
                         environment = environment.wireValue,
                     ),
                 )
-                return response.body?.data
+                val data = response.body?.data
                     ?: throw AppActorError.Decoding("Empty integration session response.")
+                clearFreshlyMintedAnonymousUser(appUserId)
+                return data
             } catch (http: AppActorBackendException.Http) {
                 when {
                     http.statusCode == 503 && http.error?.code == CODE_BUSY && busyAttempts < MAX_BUSY_RETRIES -> {
@@ -547,8 +785,11 @@ internal class AppActorIntegrationContextManager(
                         delayForBusy(http.retryAfterSeconds)
                     }
                     http.signatureVerified && http.statusCode == 409 && http.error?.code == CODE_ALIAS_NOT_CANONICAL -> {
-                        throw AppActorError.InvalidConfiguration(
-                            "Canonical appUserId is required before using integration context; complete login first.",
+                        clearFreshlyMintedAnonymousUser(appUserId)
+                        throw AppActorError.Server(
+                            description = "Canonical appUserId is required before using integration context; complete login first.",
+                            statusCode = 409,
+                            throwable = http,
                         )
                     }
                     http.signatureVerified && http.statusCode == 409 && http.error?.code == CODE_CONFLICT && !conflictRetried -> {
@@ -557,13 +798,22 @@ internal class AppActorIntegrationContextManager(
                     http.signatureVerified &&
                         http.statusCode == 404 &&
                         isAnonymousAppUserId(appUserId) &&
+                        freshlyMintedAnonymousAppUserId == appUserId &&
                         appUserId !in initialMetadata.sessionedUserIds &&
                         !anonymousBootstrapRetried -> {
                         anonymousBootstrapRetried = true
+                        clearFreshlyMintedAnonymousUser(appUserId)
+                        ensureActive(isIdentityCurrent)
                         // Single ETag-less GET ensures first-time anonymous user exists without empty attribute PATCH.
                         backendClient.getCustomer(appUserId = appUserId, eTag = null)
+                        ensureActive(isIdentityCurrent)
                     }
-                    else -> throw mapBackendError(http)
+                    else -> {
+                        if (http.signatureVerified && http.statusCode != 503) {
+                            clearFreshlyMintedAnonymousUser(appUserId)
+                        }
+                        throw mapBackendError(http)
+                    }
                 }
             } catch (cancellation: CancellationException) {
                 throw cancellation
@@ -626,6 +876,7 @@ internal class AppActorIntegrationContextManager(
         commands: List<AppActorPendingIntegrationCommand>,
         narrowing: Boolean,
         isIdentityCurrent: () -> Boolean,
+        throwOnItemError: Boolean = true,
     ) {
         if (commands.isEmpty()) return
         val request = AppActorIntegrationContextRequestDTO(
@@ -643,6 +894,7 @@ internal class AppActorIntegrationContextManager(
 
         ensureActive(isIdentityCurrent)
         val completedIds = mutableSetOf<String>()
+        val invalidatedPurposes = mutableSetOf<String>()
         var needsConsentRefresh = false
         var firstError: AppActorError? = null
         var meta = store.loadMetadata()
@@ -654,7 +906,9 @@ internal class AppActorIntegrationContextManager(
                 store.saveNarrowingProof(installProof)
                 val currentPending = store.loadPendingQueue()
                 val remaining = currentPending.filterNot { it.appUserId == appUserId }
-                val moved = currentPending.filter { it.appUserId == appUserId && it.isNarrowingEligible }
+                val moved = currentPending
+                    .filter { it.appUserId == appUserId && it.isNarrowingEligible }
+                    .map { it.copy(sessionId = it.sessionId ?: activeSessionId) }
                 store.savePendingQueue(remaining)
                 store.saveNarrowingQueue((store.loadNarrowingQueue() + moved).distinctBy { it.operationId })
                 meta = meta.copy(
@@ -688,16 +942,16 @@ internal class AppActorIntegrationContextManager(
                                 }
                             }
                             if (firstError == null) {
-                                firstError = AppActorError.InvalidConfiguration(
-                                    "Integration consent conflict for '${item.purpose}'; server state adopted.",
+                                firstError = AppActorError.Server(
+                                    description = "Integration consent conflict for '${item.purpose}'; server state adopted.",
                                 )
                             }
                         }
                         REASON_CONSENT_VERSION_MISMATCH -> {
                             needsConsentRefresh = true
                             if (firstError == null) {
-                                firstError = AppActorError.InvalidConfiguration(
-                                    "Integration consent version mismatch for '${item.key}'; context refreshed.",
+                                firstError = AppActorError.Server(
+                                    description = "Integration consent version mismatch for '${item.key}'; context refreshed.",
                                 )
                             }
                         }
@@ -721,15 +975,16 @@ internal class AppActorIntegrationContextManager(
                                 )
                             }
                             if (firstError == null) {
-                                firstError = AppActorError.InvalidConfiguration(
-                                    "Integration identifier version conflict for '${item.key}'.",
+                                firstError = AppActorError.Server(
+                                    description = "Integration identifier version conflict for '${item.key}'.",
                                 )
                             }
                         }
                         else -> {
+                            meta = applyConsentRejection(meta, item, invalidatedPurposes)
                             if (firstError == null) {
-                                firstError = AppActorError.InvalidConfiguration(
-                                    "Integration context conflict (${item.reason ?: "unknown"}) for '${item.key ?: item.purpose}'.",
+                                firstError = AppActorError.Server(
+                                    description = "Integration context conflict (${item.reason ?: "unknown"}) for '${item.key ?: item.purpose}'.",
                                 )
                             }
                         }
@@ -737,9 +992,10 @@ internal class AppActorIntegrationContextManager(
                 }
                 STATUS_REJECTED -> {
                     completedIds += item.operationId
+                    meta = applyConsentRejection(meta, item, invalidatedPurposes)
                     if (firstError == null) {
-                        firstError = AppActorError.InvalidConfiguration(
-                            "Integration command rejected (${item.reason ?: "unknown"}) for '${item.key ?: item.purpose}'.",
+                        firstError = AppActorError.Server(
+                            description = "Integration command rejected (${item.reason ?: "unknown"}) for '${item.key ?: item.purpose}'.",
                         )
                     }
                 }
@@ -754,7 +1010,13 @@ internal class AppActorIntegrationContextManager(
                 clearNarrowingSessionLocked()
             }
         } else {
-            val remaining = store.loadPendingQueue().filterNot { it.operationId in completedIds }
+            val remaining = store.loadPendingQueue().filterNot { cmd ->
+                cmd.operationId in completedIds ||
+                    (invalidatedPurposes.isNotEmpty() &&
+                        cmd.kind == KIND_SET_IDENTIFIER &&
+                        cmd.appUserId == appUserId &&
+                        identifierPurposeForKey(cmd.key)?.wireValue in invalidatedPurposes)
+            }
             store.savePendingQueue(remaining)
         }
 
@@ -779,7 +1041,9 @@ internal class AppActorIntegrationContextManager(
             }
         }
 
-        firstError?.let { throw it }
+        if (throwOnItemError) {
+            firstError?.let { throw it }
+        }
     }
 
     private suspend fun postBatchWithRetries(
@@ -833,9 +1097,11 @@ internal class AppActorIntegrationContextManager(
                 version = dto.version,
             )
         }
-        val nextDenied = current.localDeniedPurposes.filter { purpose ->
-            nextConsents[purpose]?.decision != DECISION_GRANTED
-        }.toSet()
+        val serverDenied = nextConsents.entries
+            .filter { (_, record) -> record.decision == DECISION_DENIED }
+            .mapTo(mutableSetOf()) { (purpose, _) -> purpose }
+        // Only add server-denied purposes here; stale GET responses must never erase local denials.
+        val nextDenied = current.localDeniedPurposes + serverDenied
         val nextVersions = state.identifiers.associate { item ->
             versionKey(item.scopeKind, item.key) to AppActorIntegrationIdentifierVersionRecord(
                 scopeKind = item.scopeKind,
@@ -886,6 +1152,69 @@ internal class AppActorIntegrationContextManager(
                 )
             }
             else -> meta
+        }
+    }
+
+    private fun applyConsentRejection(
+        meta: AppActorIntegrationContextMetadata,
+        item: AppActorIntegrationContextItemResultDTO,
+        invalidatedPurposes: MutableSet<String>,
+    ): AppActorIntegrationContextMetadata {
+        val purpose = item.purpose ?: identifierPurposeForKey(item.key)?.wireValue ?: return meta
+        return when (item.reason) {
+            REASON_CONSENT_DENIED -> {
+                invalidatedPurposes += purpose
+                val snapshot = item.currentConsent
+                if (snapshot != null) {
+                    val updated = applyConsentSnapshot(meta, purpose, snapshot)
+                    updated.copy(localDeniedPurposes = updated.localDeniedPurposes + purpose)
+                } else {
+                    val existing = meta.consents[purpose]
+                    meta.copy(
+                        consents = meta.consents + (
+                            purpose to AppActorIntegrationConsentRecord(
+                                decision = DECISION_DENIED,
+                                policyVersion = existing?.policyVersion,
+                                version = item.currentConsentVersion ?: existing?.version ?: 0,
+                            )
+                        ),
+                        localDeniedPurposes = meta.localDeniedPurposes + purpose,
+                    )
+                }
+            }
+            REASON_CONSENT_UNKNOWN -> {
+                invalidatedPurposes += purpose
+                val snapshot = item.currentConsent
+                if (snapshot != null && snapshot.decision != DECISION_GRANTED) {
+                    applyConsentSnapshot(meta, purpose, snapshot)
+                } else {
+                    meta.copy(consents = meta.consents - purpose)
+                }
+            }
+            else -> meta
+        }
+    }
+
+    private fun invalidateActiveSessionBestEffort(meta: AppActorIntegrationContextMetadata) {
+        runCatching { store.saveActiveProof(null) }
+        if (meta.sessionId != null ||
+            meta.consents.isNotEmpty() ||
+            meta.localDeniedPurposes.isNotEmpty() ||
+            meta.identifierVersions.isNotEmpty()
+        ) {
+            runCatching {
+                store.saveMetadata(
+                    meta.copy(
+                        sessionId = null,
+                        sessionAppUserId = null,
+                        sessionEnvironment = null,
+                        contextSeeded = false,
+                        consents = emptyMap(),
+                        localDeniedPurposes = emptySet(),
+                        identifierVersions = emptyMap(),
+                    ),
+                )
+            }
         }
     }
 
@@ -1098,10 +1427,13 @@ internal class AppActorIntegrationContextManager(
         const val REASON_CONSENT_VERSION_CONFLICT = "consent_version_conflict"
         const val REASON_CONSENT_VERSION_MISMATCH = "consent_version_mismatch"
         const val REASON_VERSION_CONFLICT = "version_conflict"
+        const val REASON_CONSENT_DENIED = "consent_denied"
+        const val REASON_CONSENT_UNKNOWN = "consent_unknown"
 
         const val CODE_BUSY = "INTEGRATION_CONTEXT_BUSY"
         const val CODE_CONFLICT = "CONFLICT"
         const val CODE_ALIAS_NOT_CANONICAL = "ALIAS_NOT_CANONICAL"
+        const val CODE_VALIDATION_ERROR = "VALIDATION_ERROR"
 
         const val MAX_BUSY_RETRIES = 2
         const val DEFAULT_BUSY_RETRY_AFTER_SECONDS = 2.0
