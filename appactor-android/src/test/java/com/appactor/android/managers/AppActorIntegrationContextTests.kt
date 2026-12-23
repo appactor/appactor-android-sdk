@@ -1129,6 +1129,408 @@ class AppActorIntegrationContextTests {
         }
     }
 
+    @Test
+    fun `offline setConsent Denied supersedes queued Granted and preserves local denial on conflict`() = runBlocking {
+        val store = newStore()
+        val backend = FakeIntegrationBackend()
+        val manager = newManager(backend, store)
+        manager.setConsent("user_1", AppActorIntegrationConsentPurpose.Attribution, AppActorIntegrationConsentDecision.Granted) { true }
+        val installId = store.cachedInstallId!!
+        val sessionId = store.loadMetadata().sessionId!!
+
+        // Queue an offline grant that fails with a network error.
+        backend.onPostContext = { _, _, _ -> throw AppActorBackendException.Network("offline") }
+        assertTrue(
+            runCatching {
+                manager.setConsent("user_1", AppActorIntegrationConsentPurpose.Attribution, AppActorIntegrationConsentDecision.Granted) { true }
+            }.exceptionOrNull() is AppActorError.Network,
+        )
+        assertTrue(store.loadPendingQueue().any { it.kind == "set_consent" && it.decision == "granted" })
+
+        // Add a queued set_identifier for attribution and an unrelated clear so flush throws offline.
+        store.savePendingQueue(
+            store.loadPendingQueue() + listOf(
+                AppActorPendingIntegrationCommand(
+                    operationId = "op_af_stale",
+                    kind = "set_identifier",
+                    appUserId = "user_1",
+                    installId = installId,
+                    environment = "production",
+                    sessionId = sessionId,
+                    scopeKind = "install",
+                    scopeId = installId,
+                    key = "appsflyer_id",
+                    value = "af_stale",
+                    clientSeq = 5L,
+                    expectedConsentVersion = 1,
+                ),
+                AppActorPendingIntegrationCommand(
+                    operationId = "op_other_clear",
+                    kind = "clear_identifier",
+                    appUserId = "user_1",
+                    installId = installId,
+                    environment = "production",
+                    sessionId = sessionId,
+                    scopeKind = "user",
+                    key = "braze_external_id",
+                    clientSeq = 6L,
+                ),
+            ),
+        )
+
+        val postsBeforeDeny = backend.postContextCalls.size
+        assertTrue(
+            runCatching {
+                manager.setConsent("user_1", AppActorIntegrationConsentPurpose.Attribution, AppActorIntegrationConsentDecision.Denied) { true }
+            }.exceptionOrNull() is AppActorError.Network,
+        )
+        val denyAttemptCmds = backend.postContextCalls.drop(postsBeforeDeny).flatMap { it.third.commands }
+        assertTrue(denyAttemptCmds.none { it.kind == "set_consent" && it.decision == "granted" })
+        assertTrue(denyAttemptCmds.none { it.key == "appsflyer_id" })
+        val queueAfterDeny = store.loadPendingQueue()
+        assertTrue(queueAfterDeny.none { it.kind == "set_consent" && it.decision == "granted" })
+        assertTrue(queueAfterDeny.none { it.key == "appsflyer_id" })
+        assertTrue(queueAfterDeny.any { it.kind == "set_consent" && it.purpose == "attribution" && it.decision == "denied" })
+        assertTrue("attribution" in store.loadMetadata().localDeniedPurposes)
+
+        // When set_consent(Denied) receives consent_version_conflict returning granted, keep local denial.
+        backend.onPostContext = { _, _, req ->
+            AppActorBackendHttpResponse(
+                body = AppActorIntegrationContextResponseEnvelopeDTO(
+                    data = AppActorIntegrationContextResponseDTO(
+                        schemaVersion = 1,
+                        installId = req.installId,
+                        sessionMode = "active",
+                        results = req.commands.map { cmd ->
+                            if (cmd.kind == "set_consent" && cmd.purpose == "attribution") {
+                                AppActorIntegrationContextItemResultDTO(
+                                    operationId = cmd.operationId,
+                                    kind = cmd.kind,
+                                    scopeKind = "user",
+                                    scopeId = "uid_1",
+                                    purpose = cmd.purpose,
+                                    version = 5,
+                                    status = "conflict",
+                                    reason = "consent_version_conflict",
+                                    currentConsent = AppActorIntegrationConsentSnapshotDTO("granted", "id-p1", 5),
+                                )
+                            } else {
+                                AppActorIntegrationContextItemResultDTO(
+                                    operationId = cmd.operationId,
+                                    kind = cmd.kind,
+                                    scopeKind = cmd.scopeKind ?: "user",
+                                    scopeId = cmd.scopeId ?: "uid_1",
+                                    key = cmd.key,
+                                    version = 1,
+                                    status = "applied",
+                                )
+                            }
+                        },
+                    ),
+                ),
+                statusCode = 200,
+                signatureVerified = true,
+            )
+        }
+        val conflictErr = runCatching {
+            manager.setConsent("user_1", AppActorIntegrationConsentPurpose.Attribution, AppActorIntegrationConsentDecision.Denied) { true }
+        }.exceptionOrNull()
+        assertTrue(conflictErr is AppActorError.Server)
+        assertEquals(5, store.loadMetadata().consents["attribution"]?.version)
+        assertEquals("granted", store.loadMetadata().consents["attribution"]?.decision)
+        assertTrue("attribution" in store.loadMetadata().localDeniedPurposes)
+        val blockedErr = runCatching {
+            manager.setIdentifier("user_1", AppActorIntegrationIdentifier.AppsFlyerId, "af_blocked") { true }
+        }.exceptionOrNull()
+        assertTrue(blockedErr is AppActorError.InvalidConfiguration)
+    }
+
+    @Test
+    fun `offline clearIdentifier supersedes queued set_identifier even when prior flush fails`() = runBlocking {
+        val store = newStore()
+        val backend = FakeIntegrationBackend()
+        val manager = newManager(backend, store)
+        manager.setConsent("user_1", AppActorIntegrationConsentPurpose.Attribution, AppActorIntegrationConsentDecision.Granted) { true }
+        val installId = store.cachedInstallId!!
+        val sessionId = store.loadMetadata().sessionId!!
+
+        backend.onPostContext = { _, _, _ -> throw AppActorBackendException.Network("offline") }
+        assertTrue(
+            runCatching {
+                manager.setIdentifier("user_1", AppActorIntegrationIdentifier.AppsFlyerId, "af_old") { true }
+            }.exceptionOrNull() is AppActorError.Network,
+        )
+        store.savePendingQueue(
+            store.loadPendingQueue() + AppActorPendingIntegrationCommand(
+                operationId = "op_other_pending",
+                kind = "clear_identifier",
+                appUserId = "user_1",
+                installId = installId,
+                environment = "production",
+                sessionId = sessionId,
+                scopeKind = "user",
+                key = "braze_external_id",
+                clientSeq = 9L,
+            ),
+        )
+
+        val postsBeforeClear = backend.postContextCalls.size
+        assertTrue(
+            runCatching {
+                manager.clearIdentifier("user_1", AppActorIntegrationIdentifier.AppsFlyerId) { true }
+            }.exceptionOrNull() is AppActorError.Network,
+        )
+        val sentDuringClear = backend.postContextCalls.drop(postsBeforeClear).flatMap { it.third.commands }
+        assertTrue(sentDuringClear.none { it.kind == "set_identifier" && it.key == "appsflyer_id" })
+        val queueAfterClear = store.loadPendingQueue()
+        assertTrue(queueAfterClear.none { it.kind == "set_identifier" && it.key == "appsflyer_id" })
+        assertTrue(queueAfterClear.any { it.kind == "clear_identifier" && it.key == "appsflyer_id" })
+    }
+
+    @Test
+    fun `collectDeviceIdentifiers never persists gps_adid on failure and drops stale queued gps_adid`() = runBlocking {
+        val store = newStore()
+        val backend = FakeIntegrationBackend()
+        val manager = newManager(
+            backend = backend,
+            store = store,
+            advertisingIdReader = {
+                AppActorAdvertisingIdInfo("123E4567-E89B-12D3-A456-426614174000", isLimitAdTrackingEnabled = false)
+            },
+        )
+        manager.setConsent("user_1", AppActorIntegrationConsentPurpose.Advertising, AppActorIntegrationConsentDecision.Granted) { true }
+        val installId = store.cachedInstallId!!
+        val sessionId = store.loadMetadata().sessionId!!
+
+        backend.onPostContext = { _, _, _ -> throw AppActorBackendException.Network("offline") }
+        assertTrue(runCatching { manager.collectDeviceIdentifiers("user_1") { true } }.exceptionOrNull() is AppActorError.Network)
+        assertTrue(store.loadPendingQueue().none { it.key == "gps_adid" })
+
+        // Pre-existing gps_adid in storage must be dropped during flush without sending.
+        backend.onPostContext = null
+        store.savePendingQueue(
+            listOf(
+                AppActorPendingIntegrationCommand(
+                    operationId = "op_stale_gps",
+                    kind = "set_identifier",
+                    appUserId = "user_1",
+                    installId = installId,
+                    environment = "production",
+                    sessionId = sessionId,
+                    scopeKind = "install",
+                    scopeId = installId,
+                    key = "gps_adid",
+                    value = "123e4567-e89b-12d3-a456-426614174000",
+                    clientSeq = 4L,
+                    expectedConsentVersion = 1,
+                ),
+            ),
+        )
+        val postsBefore = backend.postContextCalls.size
+        manager.setConsent("user_1", AppActorIntegrationConsentPurpose.Advertising, AppActorIntegrationConsentDecision.Granted) { true }
+        assertTrue(store.loadPendingQueue().isEmpty())
+        val flushedCmds = backend.postContextCalls.drop(postsBefore).flatMap { it.third.commands }
+        assertTrue(flushedCmds.none { it.key == "gps_adid" })
+    }
+
+    @Test
+    fun `narrowing flush for old user does not pollute new user metadata or localDeniedPurposes`() = runBlocking {
+        val store = newStore()
+        val backend = FakeIntegrationBackend()
+        val manager = newManager(backend, store)
+        val installId = store.ensureInstallId()
+
+        // User B already has an active session with granted attribution; User A has a pending narrowing denial.
+        manager.setConsent("user_b", AppActorIntegrationConsentPurpose.Attribution, AppActorIntegrationConsentDecision.Granted) { true }
+        store.saveMetadata(
+            store.loadMetadata().copy(
+                narrowingSession = com.appactor.android.storage.AppActorIntegrationNarrowingSessionMetadata(
+                    appUserId = "user_a",
+                    installId = installId,
+                    sessionId = "sess_a",
+                ),
+            ),
+        )
+        store.saveNarrowingProof("proof_user_a")
+        store.saveNarrowingQueue(
+            listOf(
+                AppActorPendingIntegrationCommand(
+                    operationId = "op_nar_a_deny",
+                    kind = "set_consent",
+                    appUserId = "user_a",
+                    installId = installId,
+                    environment = "production",
+                    sessionId = "sess_a",
+                    purpose = "attribution",
+                    decision = "denied",
+                    policyVersion = AppActorIntegrationValidation.POLICY_VERSION,
+                    expectedVersion = 1,
+                ),
+            ),
+        )
+        manager.flushNarrowingQueueIfNeeded()
+        assertNull(store.loadNarrowingProof())
+        assertTrue(store.loadNarrowingQueue().isEmpty())
+        assertFalse("attribution" in store.loadMetadata().localDeniedPurposes)
+        assertEquals("granted", store.loadMetadata().consents["attribution"]?.decision)
+        assertEquals(1, store.loadMetadata().consents["attribution"]?.version)
+        manager.setIdentifier("user_b", AppActorIntegrationIdentifier.AppsFlyerId, "af_user_b") { true }
+
+        // Pre-session localDeniedPurposes is also cleared when switching users via onLogInTransition.
+        store.saveMetadata(store.loadMetadata().copy(sessionId = null, sessionAppUserId = null, consents = emptyMap(), localDeniedPurposes = setOf("attribution")))
+        store.saveActiveProof(null)
+        manager.onLogInTransition("user_a", "user_c")
+        assertTrue(store.loadMetadata().localDeniedPurposes.isEmpty())
+    }
+
+    @Test
+    fun `verified 404 on old user narrowing flush clears narrowing state so new user succeeds`() = runBlocking {
+        val store = newStore()
+        val backend = FakeIntegrationBackend()
+        val manager = newManager(backend, store)
+        val installId = store.ensureInstallId()
+        store.saveMetadata(
+            store.loadMetadata().copy(
+                narrowingSession = com.appactor.android.storage.AppActorIntegrationNarrowingSessionMetadata(
+                    appUserId = "user_deleted",
+                    installId = installId,
+                    sessionId = "sess_deleted",
+                ),
+            ),
+        )
+        store.saveNarrowingProof("proof_deleted")
+        store.saveNarrowingQueue(
+            listOf(
+                AppActorPendingIntegrationCommand(
+                    operationId = "op_nar_deleted",
+                    kind = "clear_identifier",
+                    appUserId = "user_deleted",
+                    installId = installId,
+                    environment = "production",
+                    sessionId = "sess_deleted",
+                    scopeKind = "user",
+                    key = "braze_external_id",
+                    clientSeq = 1L,
+                ),
+            ),
+        )
+
+        // Unsigned 404 preserves narrowing state.
+        backend.onPostContext = { userId, _, _ ->
+            if (userId == "user_deleted") {
+                throw httpError(404, "NOT_FOUND", "Unsigned proxy 404", verified = false)
+            }
+            error("unexpected")
+        }
+        assertTrue(runCatching { manager.flushNarrowingQueueIfNeeded() }.exceptionOrNull() is AppActorError.Unknown)
+        assertNotNull(store.loadNarrowingProof())
+        assertEquals(listOf("op_nar_deleted"), store.loadNarrowingQueue().map { it.operationId })
+
+        // Verified 404 drops narrowing state and allows new user B to succeed immediately.
+        backend.onPostContext = { userId, _, req ->
+            if (userId == "user_deleted") {
+                throw httpError(404, "NOT_FOUND", "User erased", verified = true)
+            }
+            AppActorBackendHttpResponse(
+                body = AppActorIntegrationContextResponseEnvelopeDTO(
+                    data = AppActorIntegrationContextResponseDTO(
+                        schemaVersion = 1,
+                        installId = req.installId,
+                        sessionMode = "active",
+                        results = req.commands.map { cmd ->
+                            AppActorIntegrationContextItemResultDTO(
+                                operationId = cmd.operationId,
+                                kind = cmd.kind,
+                                scopeKind = "user",
+                                scopeId = "uid_b",
+                                purpose = cmd.purpose,
+                                version = 1,
+                                status = "applied",
+                                currentConsent = AppActorIntegrationConsentSnapshotDTO(cmd.decision!!, cmd.policyVersion, 1),
+                            )
+                        },
+                    ),
+                ),
+                statusCode = 200,
+                signatureVerified = true,
+            )
+        }
+        manager.setConsent("user_b", AppActorIntegrationConsentPurpose.Attribution, AppActorIntegrationConsentDecision.Granted) { true }
+        assertNull(store.loadNarrowingProof())
+        assertTrue(store.loadNarrowingQueue().isEmpty())
+        assertNull(store.loadMetadata().narrowingSession)
+        assertEquals("granted", store.loadMetadata().consents["attribution"]?.decision)
+    }
+
+    @Test
+    fun `verified 400 403 404 and post-retry 409 map to AppActorError Server`() = runBlocking {
+        val statuses = listOf(400 to "VALIDATION_ERROR", 403 to "FORBIDDEN", 404 to "NOT_FOUND", 409 to "CONFLICT")
+        for ((status, code) in statuses) {
+            val backend = FakeIntegrationBackend().apply {
+                onCreateSession = { _, _ -> throw httpError(status, code, "Server error $status", verified = true) }
+            }
+            val manager = newManager(backend)
+            val err = runCatching {
+                manager.setConsent("user_err_$status", AppActorIntegrationConsentPurpose.Attribution, AppActorIntegrationConsentDecision.Granted) { true }
+            }.exceptionOrNull()
+            assertTrue("Expected AppActorError.Server for HTTP $status, got $err", err is AppActorError.Server)
+            assertEquals(status, (err as AppActorError.Server).statusCode)
+        }
+    }
+
+    @Test
+    fun `collectDeviceIdentifiers flushes pending active queue items alongside live gps_adid`() = runBlocking {
+        val store = newStore()
+        val backend = FakeIntegrationBackend()
+        val manager = newManager(
+            backend = backend,
+            store = store,
+            advertisingIdReader = {
+                AppActorAdvertisingIdInfo("123E4567-E89B-12D3-A456-426614174000", isLimitAdTrackingEnabled = false)
+            },
+        )
+        manager.setConsent("user_1", AppActorIntegrationConsentPurpose.Advertising, AppActorIntegrationConsentDecision.Granted) { true }
+        val installId = store.cachedInstallId!!
+        val sessionId = store.loadMetadata().sessionId!!
+        store.savePendingQueue(
+            listOf(
+                AppActorPendingIntegrationCommand(
+                    operationId = "op_stale_gps",
+                    kind = "set_identifier",
+                    appUserId = "user_1",
+                    installId = installId,
+                    environment = "production",
+                    sessionId = sessionId,
+                    scopeKind = "install",
+                    scopeId = installId,
+                    key = "gps_adid",
+                    value = "999e4567-e89b-12d3-a456-426614174000",
+                    clientSeq = 3L,
+                    expectedConsentVersion = 1,
+                ),
+                AppActorPendingIntegrationCommand(
+                    operationId = "op_pending_clear",
+                    kind = "clear_identifier",
+                    appUserId = "user_1",
+                    installId = installId,
+                    environment = "production",
+                    sessionId = sessionId,
+                    scopeKind = "user",
+                    key = "meta_fbc",
+                    clientSeq = 4L,
+                ),
+            ),
+        )
+        val postsBefore = backend.postContextCalls.size
+        manager.collectDeviceIdentifiers("user_1") { true }
+        val calls = backend.postContextCalls.drop(postsBefore)
+        assertEquals(2, calls.size)
+        assertEquals(listOf("op_pending_clear"), calls[0].third.commands.map { it.operationId })
+        assertEquals("gps_adid", calls[1].third.commands.single().key)
+        assertEquals("123e4567-e89b-12d3-a456-426614174000", calls[1].third.commands.single().value)
+        assertTrue(store.loadPendingQueue().isEmpty())
+    }
+
     private fun assertThrowsInvalid(block: () -> Unit) {
         val error = runCatching(block).exceptionOrNull()
         assertTrue("Expected AppActorError.InvalidConfiguration, got $error", error is AppActorError.InvalidConfiguration)

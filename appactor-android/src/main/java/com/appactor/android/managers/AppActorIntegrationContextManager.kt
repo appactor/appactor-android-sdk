@@ -114,12 +114,7 @@ internal class AppActorIntegrationContextManager(
         if (decision == AppActorIntegrationConsentDecision.Denied) {
             meta = meta.copy(localDeniedPurposes = meta.localDeniedPurposes + purpose.wireValue)
             store.saveMetadata(meta)
-            val filteredQueue = store.loadPendingQueue().filterNot { cmd ->
-                cmd.kind == KIND_SET_IDENTIFIER &&
-                    cmd.appUserId == appUserId &&
-                    identifierPurposeForKey(cmd.key) == purpose
-            }
-            store.savePendingQueue(filteredQueue)
+            removeSupersededForDenial(appUserId, purpose)
         }
 
         // Narrowing path: reuse logout-revoked proof only for denied consent on that exact user.
@@ -155,7 +150,15 @@ internal class AppActorIntegrationContextManager(
             }
         }
 
-        val session = ensureSessionAndSeededLocked(appUserId, isIdentityCurrent)
+        val session = try {
+            ensureSessionAndSeededLocked(appUserId, isIdentityCurrent)
+        } catch (throwable: Throwable) {
+            throwIfCancellation(throwable)
+            if (decision == AppActorIntegrationConsentDecision.Denied && !wiped && isIdentityCurrent()) {
+                enqueueOfflineDenialIfActive(appUserId, purpose)
+            }
+            throw throwable
+        }
         meta = store.loadMetadata()
         val expectedVersion = meta.consents[purpose.wireValue]?.version ?: 0
         val cmd = AppActorPendingIntegrationCommand(
@@ -295,6 +298,7 @@ internal class AppActorIntegrationContextManager(
                     clientSeq = seq,
                     observedAt = AppActorIso8601.format(nowProvider()),
                 )
+                removePendingSetIdentifier(appUserId, narrowing.installId, scopeKind, identifier.wireValue)
                 enqueueNarrowingCommand(cmd)
                 sendBatch(
                     appUserId = appUserId,
@@ -308,7 +312,17 @@ internal class AppActorIntegrationContextManager(
             }
         }
 
-        val session = ensureSessionAndSeededLocked(appUserId, isIdentityCurrent)
+        // Remove any queued set_identifier before ensureSessionAndSeededLocked flushes older items.
+        removePendingSetIdentifier(appUserId, store.cachedInstallId, identifier.scopeKind, identifier.wireValue)
+        val session = try {
+            ensureSessionAndSeededLocked(appUserId, isIdentityCurrent)
+        } catch (throwable: Throwable) {
+            throwIfCancellation(throwable)
+            if (!wiped && isIdentityCurrent()) {
+                enqueueOfflineClearIfActive(appUserId, identifier)
+            }
+            throw throwable
+        }
         meta = store.loadMetadata()
         val seq = nextClientSeq(meta)
         meta = meta.copy(nextClientSeq = seq)
@@ -330,6 +344,7 @@ internal class AppActorIntegrationContextManager(
         )
         enqueuePendingReplacing(cmd) { existing ->
             existing.appUserId == appUserId &&
+                existing.installId == cmd.installId &&
                 existing.scopeKind == cmd.scopeKind &&
                 existing.key == cmd.key
         }
@@ -349,6 +364,19 @@ internal class AppActorIntegrationContextManager(
     ) {
         val hasConsent = mutex.withLock {
             if (wiped || !isIdentityCurrent()) return
+            val meta = store.loadMetadata()
+            if (!hasVerifiedAdvertisingConsent(meta, appUserId)) return@withLock false
+            val proof = store.loadActiveProof() ?: return@withLock false
+            val sessionId = meta.sessionId ?: return@withLock false
+            val installId = store.cachedInstallId ?: return@withLock false
+            val active = ActiveSession(
+                appUserId = appUserId,
+                installId = installId,
+                sessionId = sessionId,
+                environment = meta.sessionEnvironment ?: environment.wireValue,
+                installProof = proof,
+            )
+            flushPendingQueueLocked(active, isIdentityCurrent)
             hasVerifiedAdvertisingConsent(store.loadMetadata(), appUserId)
         }
         if (!hasConsent) {
@@ -388,12 +416,7 @@ internal class AppActorIntegrationContextManager(
                         expectedConsentVersion = consent.version,
                         observedAt = AppActorIso8601.format(nowProvider()),
                     )
-                    enqueuePendingReplacing(cmd) { existing ->
-                        existing.appUserId == appUserId &&
-                            existing.scopeKind == cmd.scopeKind &&
-                            existing.key == cmd.key
-                    }
-                    // Keep session reference honest in case of concurrent mutation.
+                    // gps_adid is live-send only and must never be persisted in the offline queue.
                     check(sessionId.isNotEmpty())
                     sendBatch(
                         appUserId = appUserId,
@@ -421,7 +444,12 @@ internal class AppActorIntegrationContextManager(
         if (userChanged) {
             clearFreshlyMintedAnonymousUser(newAppUserId)
         }
-        if (meta.sessionId != null || meta.consents.isNotEmpty() || store.loadActiveProof() != null) {
+        if (meta.sessionId != null ||
+            meta.consents.isNotEmpty() ||
+            meta.localDeniedPurposes.isNotEmpty() ||
+            meta.identifierVersions.isNotEmpty() ||
+            store.loadActiveProof() != null
+        ) {
             clearActiveSessionLocked(meta, dropPendingForUser = previousAppUserId)
         }
     }
@@ -449,6 +477,9 @@ internal class AppActorIntegrationContextManager(
             return@withLock null
         }
         if (sessionId == null || sessionUser != appUserId || installId == null || proof == null) {
+            if (sessionId == null && (sessionUser == null || sessionUser == appUserId) && meta.localDeniedPurposes.isNotEmpty()) {
+                runCatching { store.saveMetadata(meta.copy(localDeniedPurposes = emptySet())) }
+            }
             return@withLock null
         }
 
@@ -612,7 +643,12 @@ internal class AppActorIntegrationContextManager(
         session: ActiveSession,
         isIdentityCurrent: () -> Boolean,
     ) {
-        val initialQueue = store.loadPendingQueue()
+        val rawQueue = store.loadPendingQueue()
+        val initialQueue = rawQueue.filterNot { it.key == AppActorIntegrationValidation.GPS_ADID_KEY }
+        if (initialQueue.size != rawQueue.size) {
+            // Never replay persisted gps_adid values from storage.
+            store.savePendingQueue(initialQueue)
+        }
         val matching = initialQueue.filter { cmd ->
             cmd.appUserId == session.appUserId &&
                 cmd.installId == session.installId &&
@@ -632,7 +668,12 @@ internal class AppActorIntegrationContextManager(
             if (meta.sessionId != session.sessionId || meta.sessionAppUserId != session.appUserId || proof == null) {
                 return
             }
-            val nextChunk = store.loadPendingQueue()
+            val currentQueue = store.loadPendingQueue()
+            val sanitizedQueue = currentQueue.filterNot { it.key == AppActorIntegrationValidation.GPS_ADID_KEY }
+            if (sanitizedQueue.size != currentQueue.size) {
+                store.savePendingQueue(sanitizedQueue)
+            }
+            val nextChunk = sanitizedQueue
                 .filter { cmd ->
                     cmd.operationId !in attemptedIds &&
                         cmd.appUserId == session.appUserId &&
@@ -713,8 +754,8 @@ internal class AppActorIntegrationContextManager(
                     }
                     continue
                 }
-                if (http != null && http.signatureVerified && http.statusCode == 403) {
-                    // postBatchWithRetries already cleared the revoked narrowing session.
+                if (http != null && http.signatureVerified && (http.statusCode == 403 || http.statusCode == 404)) {
+                    // postBatchWithRetries already cleared the revoked or erased narrowing session.
                     return
                 }
                 throw error
@@ -893,11 +934,13 @@ internal class AppActorIntegrationContextManager(
         )
 
         ensureActive(isIdentityCurrent)
+        val commandsByOperationId = commands.associateBy { it.operationId }
         val completedIds = mutableSetOf<String>()
         val invalidatedPurposes = mutableSetOf<String>()
         var needsConsentRefresh = false
         var firstError: AppActorError? = null
         var meta = store.loadMetadata()
+        var metadataChanged = false
 
         if (!narrowing && responseBody.sessionMode == SESSION_MODE_NARROWING) {
             val activeSessionId = meta.sessionId
@@ -922,23 +965,43 @@ internal class AppActorIntegrationContextManager(
                         sessionId = activeSessionId,
                     ),
                 )
+                metadataChanged = true
             }
         }
+
+        // Narrowing flushes for an old user must never mutate shared metadata for another/no active user.
+        val shouldMutateMetadata = !narrowing || meta.sessionAppUserId == appUserId
 
         for (item in responseBody.results) {
             when (item.status) {
                 STATUS_APPLIED, STATUS_DUPLICATE -> {
                     completedIds += item.operationId
-                    meta = applySucceededItem(meta, item)
+                    if (shouldMutateMetadata) {
+                        val attempted = commandsByOperationId[item.operationId]
+                        val allowClearLocalDenial = attempted?.kind == KIND_SET_CONSENT &&
+                            attempted.decision == DECISION_GRANTED
+                        meta = applySucceededItem(meta, item, allowClearLocalDenial)
+                        metadataChanged = true
+                    }
                 }
                 STATUS_CONFLICT -> {
                     completedIds += item.operationId
                     when (item.reason) {
                         REASON_CONSENT_VERSION_CONFLICT -> {
-                            item.currentConsent?.let { snapshot ->
-                                val purpose = item.purpose
-                                if (purpose != null) {
-                                    meta = applyConsentSnapshot(meta, purpose, snapshot)
+                            if (shouldMutateMetadata) {
+                                item.currentConsent?.let { snapshot ->
+                                    val purpose = item.purpose
+                                    if (purpose != null) {
+                                        // Never clear localDeniedPurposes on a conflict snapshot;
+                                        // only an explicit confirmed setConsent(Granted) clears it.
+                                        meta = applyConsentSnapshot(
+                                            meta = meta,
+                                            purpose = purpose,
+                                            snapshot = snapshot,
+                                            allowClearLocalDenial = false,
+                                        )
+                                        metadataChanged = true
+                                    }
                                 }
                             }
                             if (firstError == null) {
@@ -956,23 +1019,26 @@ internal class AppActorIntegrationContextManager(
                             }
                         }
                         REASON_VERSION_CONFLICT -> {
-                            val currentVersion = item.currentServerVersion ?: item.version
-                            val key = item.key
-                            if (currentVersion != null && currentVersion > 0 && key != null) {
-                                val vKey = versionKey(item.scopeKind, key)
-                                val existing = meta.identifierVersions[vKey]
-                                meta = meta.copy(
-                                    identifierVersions = meta.identifierVersions + (
-                                        vKey to AppActorIntegrationIdentifierVersionRecord(
-                                            scopeKind = item.scopeKind,
-                                            scopeId = item.scopeId,
-                                            key = key,
-                                            serverVersion = currentVersion,
-                                            clientSeq = existing?.clientSeq ?: (item.clientSeq ?: 0L),
-                                            state = existing?.state ?: "active",
-                                        )
-                                    ),
-                                )
+                            if (shouldMutateMetadata) {
+                                val currentVersion = item.currentServerVersion ?: item.version
+                                val key = item.key
+                                if (currentVersion != null && currentVersion > 0 && key != null) {
+                                    val vKey = versionKey(item.scopeKind, key)
+                                    val existing = meta.identifierVersions[vKey]
+                                    meta = meta.copy(
+                                        identifierVersions = meta.identifierVersions + (
+                                            vKey to AppActorIntegrationIdentifierVersionRecord(
+                                                scopeKind = item.scopeKind,
+                                                scopeId = item.scopeId,
+                                                key = key,
+                                                serverVersion = currentVersion,
+                                                clientSeq = existing?.clientSeq ?: (item.clientSeq ?: 0L),
+                                                state = existing?.state ?: "active",
+                                            )
+                                        ),
+                                    )
+                                    metadataChanged = true
+                                }
                             }
                             if (firstError == null) {
                                 firstError = AppActorError.Server(
@@ -981,7 +1047,10 @@ internal class AppActorIntegrationContextManager(
                             }
                         }
                         else -> {
-                            meta = applyConsentRejection(meta, item, invalidatedPurposes)
+                            if (shouldMutateMetadata) {
+                                meta = applyConsentRejection(meta, item, invalidatedPurposes)
+                                metadataChanged = true
+                            }
                             if (firstError == null) {
                                 firstError = AppActorError.Server(
                                     description = "Integration context conflict (${item.reason ?: "unknown"}) for '${item.key ?: item.purpose}'.",
@@ -992,7 +1061,10 @@ internal class AppActorIntegrationContextManager(
                 }
                 STATUS_REJECTED -> {
                     completedIds += item.operationId
-                    meta = applyConsentRejection(meta, item, invalidatedPurposes)
+                    if (shouldMutateMetadata) {
+                        meta = applyConsentRejection(meta, item, invalidatedPurposes)
+                        metadataChanged = true
+                    }
                     if (firstError == null) {
                         firstError = AppActorError.Server(
                             description = "Integration command rejected (${item.reason ?: "unknown"}) for '${item.key ?: item.purpose}'.",
@@ -1002,7 +1074,9 @@ internal class AppActorIntegrationContextManager(
             }
         }
 
-        store.saveMetadata(meta)
+        if (metadataChanged) {
+            store.saveMetadata(meta)
+        }
         if (narrowing) {
             val remaining = store.loadNarrowingQueue().filterNot { it.operationId in completedIds }
             store.saveNarrowingQueue(remaining)
@@ -1070,7 +1144,7 @@ internal class AppActorIntegrationContextManager(
                     delayForBusy(http.retryAfterSeconds)
                     continue
                 }
-                if (http.signatureVerified && http.statusCode == 403) {
+                if (http.signatureVerified && (http.statusCode == 403 || (narrowing && http.statusCode == 404))) {
                     if (narrowing) {
                         clearNarrowingSessionLocked()
                     } else {
@@ -1125,12 +1199,13 @@ internal class AppActorIntegrationContextManager(
     private fun applySucceededItem(
         meta: AppActorIntegrationContextMetadata,
         item: AppActorIntegrationContextItemResultDTO,
+        allowClearLocalDenial: Boolean = false,
     ): AppActorIntegrationContextMetadata {
         return when (item.kind) {
             KIND_SET_CONSENT -> {
                 val purpose = item.purpose ?: return meta
                 val snapshot = item.currentConsent ?: return meta
-                applyConsentSnapshot(meta, purpose, snapshot)
+                applyConsentSnapshot(meta, purpose, snapshot, allowClearLocalDenial = allowClearLocalDenial)
             }
             KIND_SET_IDENTIFIER, KIND_CLEAR_IDENTIFIER -> {
                 val key = item.key ?: return meta
@@ -1222,9 +1297,10 @@ internal class AppActorIntegrationContextManager(
         meta: AppActorIntegrationContextMetadata,
         purpose: String,
         snapshot: AppActorIntegrationConsentSnapshotDTO,
+        allowClearLocalDenial: Boolean = false,
     ): AppActorIntegrationContextMetadata {
         val nextDenied = when (snapshot.decision) {
-            DECISION_GRANTED -> meta.localDeniedPurposes - purpose
+            DECISION_GRANTED -> if (allowClearLocalDenial) meta.localDeniedPurposes - purpose else meta.localDeniedPurposes
             DECISION_DENIED -> meta.localDeniedPurposes + purpose
             else -> meta.localDeniedPurposes
         }
@@ -1312,6 +1388,111 @@ internal class AppActorIntegrationContextManager(
         return meta.consents[advertising]?.decision == DECISION_GRANTED
     }
 
+    private fun removeSupersededForDenial(
+        appUserId: String,
+        purpose: AppActorIntegrationConsentPurpose,
+    ) {
+        val filteredQueue = store.loadPendingQueue().filterNot { cmd ->
+            cmd.appUserId == appUserId &&
+                ((cmd.kind == KIND_SET_IDENTIFIER && identifierPurposeForKey(cmd.key) == purpose) ||
+                    (cmd.kind == KIND_SET_CONSENT &&
+                        cmd.purpose == purpose.wireValue &&
+                        cmd.decision == DECISION_GRANTED))
+        }
+        store.savePendingQueue(filteredQueue)
+    }
+
+    private fun enqueueOfflineDenialIfActive(
+        appUserId: String,
+        purpose: AppActorIntegrationConsentPurpose,
+    ) {
+        val currentMeta = store.loadMetadata()
+        val sessionId = currentMeta.sessionId
+        val installId = store.cachedInstallId
+        if (sessionId == null ||
+            currentMeta.sessionAppUserId != appUserId ||
+            currentMeta.sessionEnvironment != environment.wireValue ||
+            installId == null ||
+            store.loadActiveProof() == null
+        ) {
+            return
+        }
+        val cmd = AppActorPendingIntegrationCommand(
+            operationId = newOperationId(),
+            kind = KIND_SET_CONSENT,
+            appUserId = appUserId,
+            installId = installId,
+            environment = environment.wireValue,
+            sessionId = sessionId,
+            purpose = purpose.wireValue,
+            decision = DECISION_DENIED,
+            policyVersion = AppActorIntegrationValidation.POLICY_VERSION,
+            expectedVersion = currentMeta.consents[purpose.wireValue]?.version ?: 0,
+        )
+        val updated = store.loadPendingQueue().filterNot { existing ->
+            existing.appUserId == appUserId &&
+                ((existing.kind == KIND_SET_IDENTIFIER && identifierPurposeForKey(existing.key) == purpose) ||
+                    (existing.kind == KIND_SET_CONSENT && existing.purpose == purpose.wireValue))
+        } + cmd
+        store.savePendingQueue(updated)
+    }
+
+    private fun removePendingSetIdentifier(
+        appUserId: String,
+        installId: String?,
+        scopeKind: AppActorIntegrationIdentifierScope,
+        key: String,
+    ) {
+        val filtered = store.loadPendingQueue().filterNot { existing ->
+            existing.kind == KIND_SET_IDENTIFIER &&
+                existing.appUserId == appUserId &&
+                (installId == null || existing.installId == installId) &&
+                existing.scopeKind == scopeKind.wireValue &&
+                existing.key == key
+        }
+        store.savePendingQueue(filtered)
+    }
+
+    private fun enqueueOfflineClearIfActive(
+        appUserId: String,
+        identifier: AppActorIntegrationIdentifier,
+    ) {
+        var currentMeta = store.loadMetadata()
+        val sessionId = currentMeta.sessionId
+        val installId = store.cachedInstallId
+        if (sessionId == null ||
+            currentMeta.sessionAppUserId != appUserId ||
+            currentMeta.sessionEnvironment != environment.wireValue ||
+            installId == null ||
+            store.loadActiveProof() == null
+        ) {
+            return
+        }
+        val seq = nextClientSeq(currentMeta)
+        currentMeta = currentMeta.copy(nextClientSeq = seq)
+        store.saveMetadata(currentMeta)
+        val scopeKind = identifier.scopeKind
+        val cmd = AppActorPendingIntegrationCommand(
+            operationId = newOperationId(),
+            kind = KIND_CLEAR_IDENTIFIER,
+            appUserId = appUserId,
+            installId = installId,
+            environment = environment.wireValue,
+            sessionId = sessionId,
+            scopeKind = scopeKind.wireValue,
+            scopeId = if (scopeKind == AppActorIntegrationIdentifierScope.Install) installId else null,
+            key = identifier.wireValue,
+            clientSeq = seq,
+            observedAt = AppActorIso8601.format(nowProvider()),
+        )
+        enqueuePendingReplacing(cmd) { existing ->
+            existing.appUserId == appUserId &&
+                existing.installId == installId &&
+                existing.scopeKind == cmd.scopeKind &&
+                existing.key == cmd.key
+        }
+    }
+
     private fun enqueuePendingReplacing(
         command: AppActorPendingIntegrationCommand,
         shouldReplace: (AppActorPendingIntegrationCommand) -> Boolean,
@@ -1387,7 +1568,10 @@ internal class AppActorIntegrationContextManager(
                 requestId = throwable.requestId,
             )
             is AppActorBackendException.Http -> {
-                if (throwable.statusCode >= 500 || throwable.statusCode == 429) {
+                if (throwable.statusCode >= 500 ||
+                    throwable.statusCode == 429 ||
+                    (throwable.signatureVerified && throwable.statusCode in SERVER_ERROR_STATUS_CODES)
+                ) {
                     AppActorError.Server(
                         description = throwable.message ?: "Integration context request failed.",
                         statusCode = throwable.statusCode,
@@ -1438,5 +1622,7 @@ internal class AppActorIntegrationContextManager(
         const val MAX_BUSY_RETRIES = 2
         const val DEFAULT_BUSY_RETRY_AFTER_SECONDS = 2.0
         const val MAX_BUSY_DELAY_MS = 10_000L
+
+        val SERVER_ERROR_STATUS_CODES = setOf(400, 403, 404, 409)
     }
 }
