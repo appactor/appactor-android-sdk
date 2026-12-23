@@ -1656,6 +1656,69 @@ class AppActorIntegrationContextTests {
         assertEquals(1, readerCalls)
     }
 
+    @Test
+    fun `flushPendingQueueLocked drops queued set_identifier and grant commands for locally denied purposes`() = runBlocking {
+        val store = newStore()
+        val backend = FakeIntegrationBackend()
+        val manager = newManager(backend, store)
+
+        manager.setConsent("user_1", AppActorIntegrationConsentPurpose.Attribution, AppActorIntegrationConsentDecision.Granted) { true }
+        val meta = store.loadMetadata()
+        val installId = store.cachedInstallId!!
+        val sessionId = meta.sessionId!!
+        store.saveMetadata(meta.withAddedLocalDeniedPurposes("user_1", setOf("attribution")))
+        store.savePendingQueue(
+            listOf(
+                AppActorPendingIntegrationCommand(
+                    operationId = "op_denied_set_id",
+                    kind = "set_identifier",
+                    appUserId = "user_1",
+                    installId = installId,
+                    environment = "production",
+                    sessionId = sessionId,
+                    scopeKind = "user",
+                    key = "appsflyer_id",
+                    value = "af_stale",
+                    clientSeq = 1L,
+                    expectedConsentVersion = 1,
+                ),
+                AppActorPendingIntegrationCommand(
+                    operationId = "op_denied_grant",
+                    kind = "set_consent",
+                    appUserId = "user_1",
+                    installId = installId,
+                    environment = "production",
+                    sessionId = sessionId,
+                    purpose = "attribution",
+                    decision = "granted",
+                    policyVersion = AppActorIntegrationValidation.POLICY_VERSION,
+                    expectedVersion = 1,
+                ),
+                AppActorPendingIntegrationCommand(
+                    operationId = "op_allowed_clear",
+                    kind = "clear_identifier",
+                    appUserId = "user_1",
+                    installId = installId,
+                    environment = "production",
+                    sessionId = sessionId,
+                    scopeKind = "user",
+                    key = "meta_fbc",
+                    clientSeq = 2L,
+                ),
+            ),
+        )
+
+        val postsBefore = backend.postContextCalls.size
+        manager.setConsent("user_1", AppActorIntegrationConsentPurpose.Advertising, AppActorIntegrationConsentDecision.Granted) { true }
+        val calls = backend.postContextCalls.drop(postsBefore)
+        assertEquals(2, calls.size)
+        assertEquals(listOf("op_allowed_clear"), calls[0].third.commands.map { it.operationId })
+        val sentOperationIds = calls.flatMap { call -> call.third.commands.map { it.operationId } }
+        assertFalse("op_denied_set_id" in sentOperationIds)
+        assertFalse("op_denied_grant" in sentOperationIds)
+        assertTrue(store.loadPendingQueue().isEmpty())
+    }
+
     private fun assertThrowsInvalid(block: () -> Unit) {
         val error = runCatching(block).exceptionOrNull()
         assertTrue("Expected AppActorError.InvalidConfiguration, got $error", error is AppActorError.InvalidConfiguration)

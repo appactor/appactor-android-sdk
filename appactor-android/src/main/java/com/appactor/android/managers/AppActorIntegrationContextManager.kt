@@ -638,10 +638,14 @@ internal class AppActorIntegrationContextManager(
         session: ActiveSession,
         isIdentityCurrent: () -> Boolean,
     ) {
+        val initialDeniedPurposes = store.loadMetadata().localDeniedPurposesFor(session.appUserId)
         val rawQueue = store.loadPendingQueue()
-        val initialQueue = rawQueue.filterNot { it.key == AppActorIntegrationValidation.GPS_ADID_KEY }
+        val initialQueue = rawQueue.filterNot { cmd ->
+            cmd.key == AppActorIntegrationValidation.GPS_ADID_KEY ||
+                isSuppressedByLocalDenial(cmd, session.appUserId, initialDeniedPurposes)
+        }
         if (initialQueue.size != rawQueue.size) {
-            // Never replay persisted gps_adid values from storage.
+            // Never replay persisted gps_adid values or commands blocked by local denials.
             store.savePendingQueue(initialQueue)
         }
         val matching = initialQueue.filter { cmd ->
@@ -663,8 +667,12 @@ internal class AppActorIntegrationContextManager(
             if (meta.sessionId != session.sessionId || meta.sessionAppUserId != session.appUserId || proof == null) {
                 return
             }
+            val deniedPurposes = meta.localDeniedPurposesFor(session.appUserId)
             val currentQueue = store.loadPendingQueue()
-            val sanitizedQueue = currentQueue.filterNot { it.key == AppActorIntegrationValidation.GPS_ADID_KEY }
+            val sanitizedQueue = currentQueue.filterNot { cmd ->
+                cmd.key == AppActorIntegrationValidation.GPS_ADID_KEY ||
+                    isSuppressedByLocalDenial(cmd, session.appUserId, deniedPurposes)
+            }
             if (sanitizedQueue.size != currentQueue.size) {
                 store.savePendingQueue(sanitizedQueue)
             }
@@ -690,6 +698,20 @@ internal class AppActorIntegrationContextManager(
                 throwOnItemError = false,
             )
         }
+    }
+
+    private fun isSuppressedByLocalDenial(
+        cmd: AppActorPendingIntegrationCommand,
+        appUserId: String,
+        deniedPurposes: Set<String>,
+    ): Boolean {
+        if (deniedPurposes.isEmpty() || cmd.appUserId != appUserId) return false
+        return (cmd.kind == KIND_SET_IDENTIFIER &&
+            identifierPurposeForKey(cmd.key)?.wireValue?.let { it in deniedPurposes } == true) ||
+            (cmd.kind == KIND_SET_CONSENT &&
+                cmd.decision == DECISION_GRANTED &&
+                cmd.purpose != null &&
+                cmd.purpose in deniedPurposes)
     }
 
     private suspend fun flushNarrowingQueueLocked() {
