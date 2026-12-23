@@ -18,15 +18,15 @@ AppActor handles in-app purchases, subscriptions, and entitlements so you can fo
 
 ## Installation
 
-Add `mavenCentral()` to your dependency repositories. Then add the [AppActor Android SDK](https://central.sonatype.com/artifact/com.appactor.sdk/appactor-android/0.0.1) in your app module.
+Add `mavenCentral()` to your dependency repositories. Then add the [AppActor Android SDK](https://central.sonatype.com/artifact/com.appactor.sdk/appactor-android/0.0.2) in your app module.
 
 ```kotlin
 dependencies {
-    implementation("com.appactor.sdk:appactor-android:0.0.1")
+    implementation("com.appactor.sdk:appactor-android:0.0.2")
 }
 ```
 
-The Flutter, React Native and Capacitor bridges use `com.appactor.sdk:appactor-plugin:0.0.1`, which pulls in the core library. Native Android apps only need `appactor-android`.
+The Flutter, React Native and Capacitor bridges use `com.appactor.sdk:appactor-plugin:0.0.2`, which pulls in the core library. Native Android apps only need `appactor-android`.
 
 If migrating from the older `com.appactor` group, replace its dependency in Gradle. Using both groups in one app can cause duplicate classes. Keep your existing Kotlin imports and application ID.
 
