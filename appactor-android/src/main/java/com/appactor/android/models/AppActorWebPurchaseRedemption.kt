@@ -78,10 +78,13 @@ public sealed class AppActorWebPurchaseRedemptionResult {
     public data class Success(public val customerInfo: AppActorCustomerInfo) : AppActorWebPurchaseRedemptionResult()
 
     /**
-     * The token was rejected as missing, invalid, expired, or already redeemed.
-     * The backend intentionally returns a uniform `404` for all four cases.
+     * The token was rejected as missing, invalid, revoked, or already redeemed.
+     * The backend returns `404` without `error.code == "redemption_token_expired"`.
      */
     public data object InvalidToken : AppActorWebPurchaseRedemptionResult()
+
+    /** The token exists for the current app scope, has not been redeemed, and has expired (`404 redemption_token_expired`). */
+    public data object Expired : AppActorWebPurchaseRedemptionResult()
 
     /** The purchase already belongs to another identified user (`409 already_owned`). */
     public data object AlreadyOwned : AppActorWebPurchaseRedemptionResult()

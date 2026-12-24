@@ -10,6 +10,7 @@ import kotlinx.serialization.Serializable
 internal data class AppActorStripeRedemptionRequestDTO(
     val appUserId: String,
     val token: String,
+    val retryKey: String? = null,
 )
 
 @Serializable

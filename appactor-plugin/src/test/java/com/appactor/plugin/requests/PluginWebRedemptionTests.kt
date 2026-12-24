@@ -1,11 +1,16 @@
 package com.appactor.plugin.requests
 
+import com.appactor.android.api.AppActor
 import com.appactor.android.models.AppActorCustomerInfo
+import com.appactor.android.models.AppActorWebPurchaseRedemptionResult
 import com.appactor.plugin.encoding.CustomerInfoSurrogate
 import com.appactor.plugin.infrastructure.PluginCoder
 import com.appactor.plugin.infrastructure.PluginError
 import com.appactor.plugin.infrastructure.PluginRequestRouter
 import com.appactor.plugin.infrastructure.PluginResult
+import io.mockk.coEvery
+import io.mockk.mockkObject
+import io.mockk.unmockkObject
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -47,5 +52,23 @@ class PluginWebRedemptionTests {
         assertTrue(invalid is PluginResult.Success)
         val obj = PluginCoder.json.parseToJsonElement((invalid as PluginResult.Success).payload).jsonObject
         assertEquals("invalid_token", obj["result"]?.jsonPrimitive?.content)
+    }
+
+    @Test
+    fun `redeem_web_purchase encodes Expired as expired`() = runTest {
+        mockkObject(AppActor)
+        try {
+            coEvery { AppActor.redeemWebPurchase(any()) } returns AppActorWebPurchaseRedemptionResult.Expired
+
+            val expired = PluginRequestRouter.route(
+                "redeem_web_purchase",
+                """{"token":"${"t".repeat(43)}"}""",
+            )
+            assertTrue(expired is PluginResult.Success)
+            val obj = PluginCoder.json.parseToJsonElement((expired as PluginResult.Success).payload).jsonObject
+            assertEquals("expired", obj["result"]?.jsonPrimitive?.content)
+        } finally {
+            unmockkObject(AppActor)
+        }
     }
 }

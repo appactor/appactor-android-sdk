@@ -94,6 +94,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.io.InputStream
+import java.security.SecureRandom
+import java.util.Base64
 
 public object AppActor {
     public val shared: AppActor
@@ -108,6 +110,18 @@ public object AppActor {
     private var headlessDrain: Job? = null
     private var headlessContext: Context? = null
     private const val HEADLESS_DRAIN_TIMEOUT_MS = 60_000L
+    private const val MAX_REDEMPTION_RETRY_KEYS = 32
+    private data class RedemptionRetryKey(
+        val sessionId: Long,
+        val epoch: Long,
+        val appUserId: String,
+        val token: String,
+    )
+    private val redemptionRetryKeys = object : LinkedHashMap<RedemptionRetryKey, String>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<RedemptionRetryKey, String>?): Boolean =
+            size > MAX_REDEMPTION_RETRY_KEYS
+    }
+    private val retryKeyRandom = SecureRandom()
     private var preconfiguredCallbacks = AppActorCallbackState()
     // The app's bundled fallback offerings, for the whole process as on iOS: every runtime gets
     // it when installed, so it outlives reset(). Under the lock installRuntime takes.
@@ -1380,16 +1394,29 @@ public object AppActor {
         redemption: AppActorWebPurchaseRedemption,
     ): AppActorWebPurchaseRedemptionResult {
         return try {
-            executeGuardedRead(resolveAppUserId = true) { snapshot ->
+            executeWrite { snapshot ->
+                val stateChangedError = {
+                    AppActorWebPurchaseRedemptionResult.Error(
+                        AppActorError.Network("State changed while redeeming web purchase. Please retry.")
+                    )
+                }
+                val retryKey = getOrCreateRedemptionRetryKey(snapshot, redemption.token)
                 val response = try {
                     snapshot.runtime.backendClient.postStripeRedemption(
                         AppActorStripeRedemptionRequestDTO(
                             appUserId = snapshot.appUserId,
                             token = redemption.token,
+                            retryKey = retryKey,
                         )
                     )
                 } catch (http: AppActorBackendException.Http) {
-                    return@executeGuardedRead when {
+                    if (!isRedemptionSnapshotCurrent(snapshot)) {
+                        return@executeWrite stateChangedError()
+                    }
+                    return@executeWrite when {
+                        http.statusCode == 404 &&
+                            http.error?.code?.equals("redemption_token_expired", ignoreCase = true) == true ->
+                            AppActorWebPurchaseRedemptionResult.Expired
                         http.statusCode == 404 -> AppActorWebPurchaseRedemptionResult.InvalidToken
                         http.statusCode == 409 &&
                             http.error?.code?.equals("already_owned", ignoreCase = true) == true ->
@@ -1398,16 +1425,22 @@ public object AppActor {
                             http.toPublicAppActorError("Failed to redeem web purchase.")
                         )
                     }
-                }
-
-                if (!isSnapshotCurrent(snapshot)) {
-                    return@executeGuardedRead AppActorWebPurchaseRedemptionResult.Error(
-                        AppActorError.Network("State changed while redeeming web purchase. Please retry.")
+                } catch (throwable: Throwable) {
+                    throwIfCancellation(throwable)
+                    if (!isRedemptionSnapshotCurrent(snapshot)) {
+                        return@executeWrite stateChangedError()
+                    }
+                    return@executeWrite AppActorWebPurchaseRedemptionResult.Error(
+                        throwable.toPublicAppActorError("Failed to redeem web purchase.")
                     )
                 }
 
+                if (!isRedemptionSnapshotCurrent(snapshot)) {
+                    return@executeWrite stateChangedError()
+                }
+
                 val body = response.body
-                    ?: return@executeGuardedRead AppActorWebPurchaseRedemptionResult.Error(
+                    ?: return@executeWrite AppActorWebPurchaseRedemptionResult.Error(
                         AppActorError.Decoding("Empty web purchase redemption response.")
                     )
 
@@ -1416,21 +1449,20 @@ public object AppActor {
                         appUserId = snapshot.appUserId,
                         forceRefresh = true,
                     )
-                    if (!isSnapshotCurrent(snapshot)) {
-                        return@executeGuardedRead AppActorWebPurchaseRedemptionResult.Error(
-                            AppActorError.Network("State changed while redeeming web purchase. Please retry.")
-                        )
+                    if (!isRedemptionSnapshotCurrent(snapshot)) {
+                        return@executeWrite stateChangedError()
                     }
                     if (persistCustomerInfoIfCurrent(snapshot, fresh)) {
                         publishCustomerInfoIfCurrent(snapshot, fresh, snapshot.runtime.customerManager.lastLoadSource())
                     }
+                    if (!isRedemptionSnapshotCurrent(snapshot)) {
+                        return@executeWrite stateChangedError()
+                    }
                     fresh
                 } catch (throwable: Throwable) {
                     throwIfCancellation(throwable)
-                    if (!isSnapshotCurrent(snapshot)) {
-                        return@executeGuardedRead AppActorWebPurchaseRedemptionResult.Error(
-                            AppActorError.Network("State changed while redeeming web purchase. Please retry.")
-                        )
+                    if (!isRedemptionSnapshotCurrent(snapshot)) {
+                        return@executeWrite stateChangedError()
                     }
                     snapshot.runtime.customerManager.resetFreshness(snapshot.appUserId)
                     val fallback = body.customerInfo.toCustomerInfo(
@@ -1446,6 +1478,9 @@ public object AppActor {
                     if (persistCustomerInfoIfCurrent(snapshot, fallback)) {
                         publishCustomerInfoIfCurrent(snapshot, fallback, AppActorDiagnosticsDataSource.Network)
                     }
+                    if (!isRedemptionSnapshotCurrent(snapshot)) {
+                        return@executeWrite stateChangedError()
+                    }
                     fallback
                 }
                 AppActorWebPurchaseRedemptionResult.Success(canonicalInfo)
@@ -1455,6 +1490,38 @@ public object AppActor {
             AppActorWebPurchaseRedemptionResult.Error(
                 throwable.toPublicAppActorError("Failed to redeem web purchase.")
             )
+        }
+    }
+
+    private fun getOrCreateRedemptionRetryKey(
+        snapshot: AppActorOperationSnapshot,
+        token: String,
+    ): String {
+        val key = RedemptionRetryKey(
+            sessionId = snapshot.runtime.sessionId,
+            epoch = snapshot.epoch,
+            appUserId = snapshot.appUserId,
+            token = token,
+        )
+        synchronized(redemptionRetryKeys) {
+            redemptionRetryKeys[key]?.let { return it }
+            val bytes = ByteArray(32)
+            retryKeyRandom.nextBytes(bytes)
+            return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes).also {
+                redemptionRetryKeys[key] = it
+            }
+        }
+    }
+
+    private fun clearRedemptionRetryKeys() {
+        synchronized(redemptionRetryKeys) {
+            redemptionRetryKeys.clear()
+        }
+    }
+
+    private suspend fun isRedemptionSnapshotCurrent(snapshot: AppActorOperationSnapshot): Boolean {
+        return transitionMutex.withLock {
+            runtimeIfCurrentLocked(snapshot)?.identityStore?.currentAppUserId == snapshot.appUserId
         }
     }
 
@@ -2173,6 +2240,7 @@ public object AppActor {
 
     private fun bumpIdentityEpochLocked(): Long {
         identityEpoch += 1
+        clearRedemptionRetryKeys()
         // A delivery queued before the change is dropped, so the listener is owed the next info.
         synchronized(this) {
             runtime = runtime?.copy(notifiedCustomerInfo = null)

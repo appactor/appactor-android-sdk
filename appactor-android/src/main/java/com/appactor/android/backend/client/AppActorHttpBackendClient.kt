@@ -44,13 +44,16 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.Call
+import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okio.Buffer
+import okio.BufferedSink
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.min
@@ -430,6 +433,7 @@ internal class AppActorHttpBackendClient(
             url = buildAppActorUrl(configuration.baseUrl, "v1", "payment", "redemptions", "stripe"),
             method = "POST",
             body = request,
+            oneShot = true,
         )
         // Single attempt — redemption tokens are single-use and must not be retried automatically.
         return executeSingleAttempt(httpRequest)
@@ -441,15 +445,19 @@ internal class AppActorHttpBackendClient(
         body: T,
         experimentStickyToken: String? = null,
         extraHeaders: List<Pair<String, String>> = emptyList(),
+        oneShot: Boolean = false,
     ): Request {
         val jsonBody = AppActorBackendJson.instance.encodeToString(body)
+        val mediaType = "application/json; charset=utf-8".toMediaType()
+        val requestBody = if (oneShot) {
+            oneShotJsonRequestBody(jsonBody.toByteArray(Charsets.UTF_8), mediaType)
+        } else {
+            jsonBody.toRequestBody(mediaType)
+        }
         val path = extractPath(url)
         val builder = Request.Builder()
             .url(url)
-            .method(
-                method,
-                jsonBody.toRequestBody("application/json; charset=utf-8".toMediaType()),
-            )
+            .method(method, requestBody)
             .header("Accept", "application/json")
             .header("Content-Type", "application/json")
 
@@ -460,6 +468,18 @@ internal class AppActorHttpBackendClient(
         AppActorAuthHeaderProvider.apply(builder, configuration, path)
         return builder.build()
     }
+
+    // In-memory ByteArray keeps signatureRequestBinding readable while isOneShot() blocks
+    // OkHttp RetryAndFollowUpInterceptor and executeResendingReplayedNonce from resending.
+    private fun oneShotJsonRequestBody(bytes: ByteArray, mediaType: MediaType): RequestBody =
+        object : RequestBody() {
+            override fun contentType(): MediaType = mediaType
+            override fun contentLength(): Long = bytes.size.toLong()
+            override fun isOneShot(): Boolean = true
+            override fun writeTo(sink: BufferedSink) {
+                sink.write(bytes)
+            }
+        }
 
     private fun applyExperimentStickyHeader(
         builder: Request.Builder,
