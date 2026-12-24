@@ -470,6 +470,127 @@ class AppActorWebPurchaseRedemptionApiTests {
     }
 
     @Test
+    fun `pre-redemption GET finishing with stale dated Free during failing follow-up GET does not prevent Pro fallback`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val preRedeemGetStarted = CountDownLatch(1)
+        val releasePreRedeemGet = CountDownLatch(1)
+        val followUpGetStarted = CountDownLatch(1)
+        val releaseFollowUpGet = CountDownLatch(1)
+        val redemptionSucceeded = AtomicBoolean(false)
+        val postRedeemIfNoneMatch = Collections.synchronizedList(mutableListOf<String?>())
+
+        TestBackendServer { request ->
+            val path = request.path?.substringBefore("?") ?: ""
+            when (path) {
+                "/v1/payment/identify" -> jsonResponse(
+                    """
+                        {
+                          "requestId": "req_id",
+                          "appUserId": "user_free",
+                          "snapshotDate": "2026-12-24T12:00:00Z",
+                          "requestDate": "2026-12-24T12:00:00Z",
+                          "customer": {
+                            "entitlements": {},
+                            "subscriptions": {},
+                            "nonSubscriptions": {}
+                          }
+                        }
+                    """.trimIndent(),
+                ).addHeader("ETag", "\"etag_free_initial\"")
+                "/v1/payment/offerings" -> jsonResponse("""{"requestId":"req_off","data":{"offerings":[],"productEntitlements":{}}}""")
+                "/v1/payment/redemptions/stripe" -> {
+                    redemptionSucceeded.set(true)
+                    jsonResponse(
+                        """
+                        {
+                          "customerInfo": {
+                            "appUserId": "user_free",
+                            "entitlements": {
+                              "pro": { "isActive": true, "store": "stripe", "productId": "pro_monthly" }
+                            },
+                            "subscriptions": {},
+                            "nonSubscriptions": {}
+                          },
+                          "syncedTransactions": 1,
+                          "ownershipTransferred": false,
+                          "requestId": "req_redeem"
+                        }
+                        """.trimIndent(),
+                    )
+                }
+                "/v1/customers/user_free" -> {
+                    if (!redemptionSucceeded.get()) {
+                        preRedeemGetStarted.countDown()
+                        releasePreRedeemGet.await(5, TimeUnit.SECONDS)
+                        jsonResponse(
+                            """
+                                {
+                                  "requestId": "req_cust_stale_free",
+                                  "appUserId": "user_free",
+                                  "snapshotDate": "2026-12-24T12:01:00Z",
+                                  "requestDate": "2026-12-24T12:01:00Z",
+                                  "customer": {
+                                    "entitlements": {},
+                                    "subscriptions": {},
+                                    "nonSubscriptions": {}
+                                  }
+                                }
+                            """.trimIndent(),
+                        ).addHeader("ETag", "\"etag_free_stale\"")
+                    } else {
+                        postRedeemIfNoneMatch += request.getHeader("If-None-Match")
+                        followUpGetStarted.countDown()
+                        releaseFollowUpGet.await(5, TimeUnit.SECONDS)
+                        jsonResponse("""{"error":{"code":"INTERNAL_ERROR"},"requestId":"r_500"}""", statusCode = 500)
+                    }
+                }
+                else -> jsonResponse("""{"error":{"code":"NOT_FOUND"}}""", statusCode = 404)
+            }
+        }.use { server ->
+            AppActor.configure(
+                AppActorConfiguration(
+                    context = context,
+                    apiKey = "pk_test_pre_redeem_get_race",
+                    appUserId = "user_free",
+                    baseUrl = server.baseUrl,
+                    options = testOptionsForLocalBackend(),
+                ),
+            )
+            AppActor.awaitBootstrapForTests()
+            assertNotNull(AppActor.customerInfo.snapshotDate)
+            assertTrue(AppActor.customerInfo.activeEntitlementKeys.isEmpty())
+
+            val redemption = requireNotNull(AppActorWebPurchaseRedemption.fromToken(token))
+            val result = coroutineScope {
+                val preRedeemGetJob = async(Dispatchers.IO) {
+                    runCatching { AppActor.getCustomerInfo() }
+                }
+                assertTrue(preRedeemGetStarted.await(5, TimeUnit.SECONDS))
+
+                val redeemJob = async(Dispatchers.IO) { AppActor.redeemWebPurchase(redemption) }
+                assertTrue(followUpGetStarted.await(5, TimeUnit.SECONDS))
+
+                releasePreRedeemGet.countDown()
+                preRedeemGetJob.await()
+                releaseFollowUpGet.countDown()
+                redeemJob.await()
+            }
+
+            assertTrue(result is AppActorWebPurchaseRedemptionResult.Success)
+            assertTrue((result as AppActorWebPurchaseRedemptionResult.Success).customerInfo.hasActiveEntitlement("pro"))
+            assertTrue(AppActor.customerInfo.hasActiveEntitlement("pro"))
+            assertTrue(AppActor.customerInfoFlow.value.hasActiveEntitlement("pro"))
+
+            val offlineInfo = AppActor.getCustomerInfo()
+            assertTrue(postRedeemIfNoneMatch.size >= 2)
+            assertTrue(postRedeemIfNoneMatch.all { it == null })
+            assertTrue(offlineInfo.hasActiveEntitlement("pro"))
+            assertTrue(AppActor.customerInfo.hasActiveEntitlement("pro"))
+            assertTrue(AppActor.customerInfoFlow.value.hasActiveEntitlement("pro"))
+        }
+    }
+
+    @Test
     fun `stale snapshot after logOut or reset does not insert retryKey`() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
 

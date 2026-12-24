@@ -803,12 +803,18 @@ public object AppActor {
             }
         }
         return executeGuardedRead(resolveAppUserId = true) { snapshot ->
+            val fetchGeneration = snapshot.runtime.customerManager.currentGeneration(snapshot.appUserId)
             val (info, source) = fetchAndReconcileCustomerInfo(
                 snapshot = snapshot,
                 forceRefresh = forceRefresh,
                 allowOfflineFallbackOnTransientError = true,
             )
-            publishAndResolveCustomerInfoIfCurrent(snapshot, info, source)
+            publishAndResolveCustomerInfoIfCurrent(
+                snapshot = snapshot,
+                info = info,
+                source = source,
+                expectedCustomerGeneration = fetchGeneration,
+            )
         }
     }
 
@@ -1456,6 +1462,14 @@ public object AppActor {
                         AppActorError.Decoding("Empty web purchase redemption response.")
                     )
 
+                val startGeneration = transitionMutex.withLock {
+                    val currentRuntime = runtimeIfCurrentLocked(snapshot)
+                        ?.takeIf { it.identityStore.currentAppUserId == snapshot.appUserId }
+                        ?: return@withLock null
+                    currentRuntime.customerManager.recordMutation(snapshot.appUserId)
+                    currentRuntime.customerInfoGeneration
+                } ?: return@executeWrite stateChangedError()
+
                 val canonicalInfo = try {
                     val fresh = snapshot.runtime.customerManager.getCustomerInfo(
                         appUserId = snapshot.appUserId,
@@ -1488,7 +1502,6 @@ public object AppActor {
                             AppActorVerificationResult.NotRequested
                         },
                     )
-                    val startGeneration = snapshot.runtime.customerInfoGeneration
                     val callback = transitionMutex.withLock {
                         val currentRuntime = runtimeIfCurrentLocked(snapshot)
                             ?.takeIf { it.identityStore.currentAppUserId == snapshot.appUserId }
@@ -1573,12 +1586,18 @@ public object AppActor {
         val effectiveSnapshot = snapshot.copy(
             appUserId = snapshot.runtime.identityStore.currentAppUserId ?: snapshot.appUserId,
         )
+        val fetchGeneration = effectiveSnapshot.runtime.customerManager.currentGeneration(effectiveSnapshot.appUserId)
         val (info, source) = fetchAndReconcileCustomerInfo(
             snapshot = effectiveSnapshot,
             forceRefresh = false,
             allowOfflineFallbackOnTransientError = false,
         )
-        return publishAndResolveCustomerInfoIfCurrent(effectiveSnapshot, info, source)
+        return publishAndResolveCustomerInfoIfCurrent(
+            snapshot = effectiveSnapshot,
+            info = info,
+            source = source,
+            expectedCustomerGeneration = fetchGeneration,
+        )
     }
 
     private suspend fun configureInternal(configuration: AppActorConfiguration) {
@@ -1743,12 +1762,18 @@ public object AppActor {
             if (snapshot.runtime.canSkipCustomerPoll(snapshot.appUserId)) {
                 return@executeGuardedRead null
             }
+            val fetchGeneration = snapshot.runtime.customerManager.currentGeneration(snapshot.appUserId)
             val (info, source) = fetchAndReconcileCustomerInfo(
                 snapshot = snapshot,
                 forceRefresh = false,
                 allowOfflineFallbackOnTransientError = false,
             )
-            publishAndResolveCustomerInfoIfCurrent(snapshot, info, source)
+            publishAndResolveCustomerInfoIfCurrent(
+                snapshot = snapshot,
+                info = info,
+                source = source,
+                expectedCustomerGeneration = fetchGeneration,
+            )
         }
     }
 
@@ -2079,12 +2104,19 @@ public object AppActor {
         snapshot: AppActorOperationSnapshot,
         info: AppActorCustomerInfo,
         source: AppActorDiagnosticsDataSource? = null,
+        expectedCustomerGeneration: Long? = null,
     ): AppActorCustomerInfo {
         var callback: ((AppActorCustomerInfo) -> Unit)? = null
         val resolved = transitionMutex.withLock {
             val currentRuntime = runtimeIfCurrentLocked(snapshot)?.takeIf { it.ownsCustomerInfo(info) }
                 ?: return@withLock info
             val preLatest = synchronized(this@AppActor) { runtime }
+            if (expectedCustomerGeneration != null &&
+                !currentRuntime.customerManager.isGenerationCurrent(snapshot.appUserId, expectedCustomerGeneration)
+            ) {
+                return@withLock preLatest?.takeIf { it.sessionId == currentRuntime.sessionId }?.lastCustomerInfo
+                    ?: currentRuntime.lastCustomerInfo
+            }
             if (preLatest != null &&
                 preLatest.sessionId == currentRuntime.sessionId &&
                 info.isSnapshotOlderThan(preLatest.lastCustomerInfo)
