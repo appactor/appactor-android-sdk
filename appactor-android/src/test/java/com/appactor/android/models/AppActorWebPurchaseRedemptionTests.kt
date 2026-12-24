@@ -1,16 +1,27 @@
 package com.appactor.android.models
 
 import com.appactor.android.backend.client.AppActorBackendException
+import com.appactor.android.backend.client.AppActorBackendJson
 import com.appactor.android.backend.client.AppActorHttpBackendClient
+import com.appactor.android.backend.client.AppActorResponseSignatureVerifier
 import com.appactor.android.backend.dto.AppActorCustomerDTO
 import com.appactor.android.backend.dto.AppActorStripeRedemptionRequestDTO
 import com.appactor.android.backend.dto.AppActorStripeRedemptionResponseDTO
 import com.appactor.android.backend.mappers.toModel
+import io.mockk.every
+import io.mockk.mockkObject
+import io.mockk.unmockkObject
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -160,6 +171,82 @@ class AppActorWebPurchaseRedemptionTests {
             assertTrue(server.requestCount == beforeCount + 1)
         } finally {
             server.shutdown()
+        }
+    }
+
+    @Test
+    fun `request DTO omits null retryKey and encodes provided retryKey`() {
+        val withoutRetryKey = AppActorBackendJson.instance.encodeToString(
+            AppActorStripeRedemptionRequestDTO.serializer(),
+            AppActorStripeRedemptionRequestDTO(appUserId = "buyer", token = "a".repeat(43)),
+        )
+        assertFalse(withoutRetryKey.contains("retryKey"))
+
+        val retryKey = "B".repeat(43)
+        val withRetryKey = AppActorBackendJson.instance.encodeToString(
+            AppActorStripeRedemptionRequestDTO.serializer(),
+            AppActorStripeRedemptionRequestDTO(appUserId = "buyer", token = "a".repeat(43), retryKey = retryKey),
+        )
+        assertTrue(withRetryKey.contains(""""retryKey":"$retryKey""""))
+    }
+
+    @Test
+    fun `postStripeRedemption uses one-shot body and never resends on verified nonce-replay 409`() = runBlocking {
+        var callCount = 0
+        var isOneShot: Boolean? = null
+        var capturedBinding: String? = null
+        mockkObject(AppActorResponseSignatureVerifier)
+        try {
+            every {
+                AppActorResponseSignatureVerifier.verifyWithClockCalibration(
+                    any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(),
+                )
+            } answers {
+                capturedBinding = arg(6)
+                AppActorResponseSignatureVerifier.VerificationResult.Success
+            }
+            val config = AppActorConfiguration(
+                context = ApplicationProvider.getApplicationContext(),
+                apiKey = "pk_test_123",
+                baseUrl = "https://api.example.test",
+                options = AppActorConfiguration.Options(
+                    verifyResponseSignatures = true,
+                    requireResponseSignatures = true,
+                ),
+            )
+            val okHttpClient = OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    callCount += 1
+                    isOneShot = chain.request().body?.isOneShot()
+                    Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(409)
+                        .message("Conflict")
+                        .body(
+                            """{"error":{"code":"CONFLICT","message":"Response signing nonce has already been used."}}"""
+                                .toResponseBody("application/json".toMediaType())
+                        )
+                        .build()
+                }
+                .build()
+            val client = AppActorHttpBackendClient(config, okHttpClient)
+            val error = runCatching {
+                client.postStripeRedemption(
+                    AppActorStripeRedemptionRequestDTO(
+                        appUserId = "buyer",
+                        token = "a".repeat(43),
+                        retryKey = "r".repeat(43),
+                    )
+                )
+            }.exceptionOrNull() as? AppActorBackendException.Http
+
+            assertEquals(409, error?.statusCode)
+            assertEquals(1, callCount)
+            assertEquals(true, isOneShot)
+            assertNotNull(capturedBinding)
+        } finally {
+            unmockkObject(AppActorResponseSignatureVerifier)
         }
     }
 }

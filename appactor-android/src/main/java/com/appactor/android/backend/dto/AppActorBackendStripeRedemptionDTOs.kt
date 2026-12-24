@@ -1,15 +1,14 @@
 package com.appactor.android.backend.dto
 
-import com.appactor.android.backend.mappers.toInstantOrNull
 import com.appactor.android.backend.mappers.toModel
 import com.appactor.android.models.AppActorCustomerInfo
-import com.appactor.android.models.AppActorTokenBalance
 import kotlinx.serialization.Serializable
 
 @Serializable
 internal data class AppActorStripeRedemptionRequestDTO(
     val appUserId: String,
     val token: String,
+    val retryKey: String? = null,
 )
 
 @Serializable
@@ -34,23 +33,25 @@ internal data class AppActorRedemptionUserDTO(
     val subscriptions: Map<String, AppActorRedemptionSubscriptionDTO> = emptyMap(),
     val nonSubscriptions: Map<String, List<AppActorNonSubscriptionDTO>> = emptyMap(),
 ) {
-    fun toCustomerInfo(fallbackAppUserId: String, requestId: String?): AppActorCustomerInfo {
-        return AppActorCustomerInfo(
-            entitlements = entitlements.mapValues { (id, dto) -> dto.toModel(id) },
-            subscriptions = subscriptions.mapValues { (key, dto) -> dto.toSubscriptionDTO().toModel(key) },
-            nonSubscriptions = nonSubscriptions.mapValues { (_, list) -> list.map { it.toModel() } },
-            consumableBalances = null,
-            tokenBalance = tokenBalance?.let { AppActorTokenBalance(it.renewable, it.nonRenewable, it.total) },
-            snapshotDate = null,
-            appUserId = appUserId ?: fallbackAppUserId,
+    fun toCustomerEnvelope(fallbackAppUserId: String, requestId: String?): AppActorCustomerEnvelopeDTO {
+        return AppActorCustomerEnvelopeDTO(
             requestId = requestId,
-            requestDate = null,
-            firstSeen = (firstSeen ?: firstSeenAt).toInstantOrNull(),
-            lastSeen = (lastSeen ?: lastSeenAt).toInstantOrNull(),
-            managementUrl = managementUrl,
-            duplicateSubscriptionStores = duplicateSubscriptionStores,
-            isComputedOffline = false,
+            appUserId = appUserId ?: fallbackAppUserId,
+            customer = AppActorCustomerDTO(
+                managementUrl = managementUrl,
+                duplicateSubscriptionStores = duplicateSubscriptionStores,
+                tokenBalance = tokenBalance,
+                firstSeen = firstSeen ?: firstSeenAt,
+                lastSeen = lastSeen ?: lastSeenAt,
+                entitlements = entitlements,
+                subscriptions = subscriptions.mapValues { (_, dto) -> dto.toSubscriptionDTO() },
+                nonSubscriptions = nonSubscriptions,
+            ),
         )
+    }
+
+    fun toCustomerInfo(fallbackAppUserId: String, requestId: String?): AppActorCustomerInfo {
+        return toCustomerEnvelope(fallbackAppUserId, requestId).toModel()
     }
 }
 

@@ -1521,6 +1521,10 @@ package com.appactor.android.models {
     property public final com.appactor.android.models.AppActorError error;
   }
 
+  public static final class AppActorWebPurchaseRedemptionResult.Expired extends com.appactor.android.models.AppActorWebPurchaseRedemptionResult {
+    field public static final com.appactor.android.models.AppActorWebPurchaseRedemptionResult.Expired INSTANCE;
+  }
+
   public static final class AppActorWebPurchaseRedemptionResult.InvalidToken extends com.appactor.android.models.AppActorWebPurchaseRedemptionResult {
     field public static final com.appactor.android.models.AppActorWebPurchaseRedemptionResult.InvalidToken INSTANCE;
   }

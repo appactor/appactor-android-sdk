@@ -9,7 +9,7 @@ plugins {
 }
 
 group = providers.gradleProperty("GROUP").get()
-version = providers.gradleProperty("VERSION_NAME").getOrElse("0.0.2")
+version = providers.gradleProperty("VERSION_NAME").getOrElse("0.0.3")
 
 mavenPublishing {
     coordinates(group.toString(), "appactor-android", version.toString())

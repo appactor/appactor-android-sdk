@@ -49,6 +49,9 @@ internal class RedeemWebPurchaseRequest(
             AppActorWebPurchaseRedemptionResult.InvalidToken -> WebPurchaseRedemptionResultSurrogate(
                 result = "invalid_token",
             )
+            AppActorWebPurchaseRedemptionResult.Expired -> WebPurchaseRedemptionResultSurrogate(
+                result = "expired",
+            )
             AppActorWebPurchaseRedemptionResult.AlreadyOwned -> WebPurchaseRedemptionResultSurrogate(
                 result = "already_owned",
             )

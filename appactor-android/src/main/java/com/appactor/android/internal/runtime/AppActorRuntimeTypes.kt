@@ -71,6 +71,7 @@ internal data class AppActorRuntimeState(
     val onReceiptPipelineEvent: ((AppActorReceiptPipelineEvent) -> Unit)? = null,
     val onDeferredPurchaseResolved: ((productId: String, customerInfo: AppActorCustomerInfo) -> Unit)? = null,
     val lastCustomerInfo: AppActorCustomerInfo = AppActorCustomerInfo.empty,
+    val customerInfoGeneration: Long = 0L,
     // The last info handed to onCustomerInfoChanged since the identity last changed.
     val notifiedCustomerInfo: AppActorCustomerInfo? = null,
     val lastCustomerInfoSource: AppActorDiagnosticsDataSource? = null,
