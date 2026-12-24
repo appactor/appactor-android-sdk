@@ -1400,7 +1400,8 @@ public object AppActor {
                         AppActorError.Network("State changed while redeeming web purchase. Please retry.")
                     )
                 }
-                val retryKey = getOrCreateRedemptionRetryKey(snapshot, redemption.token)
+                val retryKey = getOrCreateRedemptionRetryKeyIfCurrent(snapshot, redemption.token)
+                    ?: return@executeWrite stateChangedError()
                 val response = try {
                     snapshot.runtime.backendClient.postStripeRedemption(
                         AppActorStripeRedemptionRequestDTO(
@@ -1421,6 +1422,16 @@ public object AppActor {
                         http.statusCode == 409 &&
                             http.error?.code?.equals("already_owned", ignoreCase = true) == true ->
                             AppActorWebPurchaseRedemptionResult.AlreadyOwned
+                        http.statusCode == 422 || http.statusCode == 403 ->
+                            AppActorWebPurchaseRedemptionResult.Error(
+                                AppActorError.Server(
+                                    description = http.message ?: "Failed to redeem web purchase.",
+                                    statusCode = http.statusCode,
+                                    scope = http.error?.scope,
+                                    retryAfterSeconds = http.retryAfterSeconds,
+                                    throwable = http,
+                                )
+                            )
                         else -> AppActorWebPurchaseRedemptionResult.Error(
                             http.toPublicAppActorError("Failed to redeem web purchase.")
                         )
@@ -1460,10 +1471,11 @@ public object AppActor {
                     }
                     fresh
                 } catch (throwable: Throwable) {
-                    throwIfCancellation(throwable)
+                    currentCoroutineContext().ensureActive()
                     if (!isRedemptionSnapshotCurrent(snapshot)) {
                         return@executeWrite stateChangedError()
                     }
+                    throwIfCancellation(throwable)
                     snapshot.runtime.customerManager.resetFreshness(snapshot.appUserId)
                     val fallback = body.customerInfo.toCustomerInfo(
                         fallbackAppUserId = snapshot.appUserId,
@@ -1475,8 +1487,18 @@ public object AppActor {
                             AppActorVerificationResult.NotRequested
                         },
                     )
-                    if (persistCustomerInfoIfCurrent(snapshot, fallback)) {
-                        publishCustomerInfoIfCurrent(snapshot, fallback, AppActorDiagnosticsDataSource.Network)
+                    val startGeneration = snapshot.runtime.customerInfoGeneration
+                    val canApplyFallback: (AppActorRuntimeState) -> Boolean = {
+                        it.customerInfoGeneration == startGeneration
+                    }
+                    if (persistCustomerInfoIfCurrent(snapshot, fallback, guard = canApplyFallback)) {
+                        publishCustomerInfoIfCurrent(
+                            snapshot = snapshot,
+                            info = fallback,
+                            source = AppActorDiagnosticsDataSource.Network,
+                            guard = canApplyFallback,
+                            allowUndatedAtGeneration = startGeneration,
+                        )
                     }
                     if (!isRedemptionSnapshotCurrent(snapshot)) {
                         return@executeWrite stateChangedError()
@@ -1493,10 +1515,13 @@ public object AppActor {
         }
     }
 
-    private fun getOrCreateRedemptionRetryKey(
+    internal suspend fun getOrCreateRedemptionRetryKeyIfCurrent(
         snapshot: AppActorOperationSnapshot,
         token: String,
-    ): String {
+    ): String? = transitionMutex.withLock {
+        if (runtimeIfCurrentLocked(snapshot)?.identityStore?.currentAppUserId != snapshot.appUserId) {
+            return@withLock null
+        }
         val key = RedemptionRetryKey(
             sessionId = snapshot.runtime.sessionId,
             epoch = snapshot.epoch,
@@ -1504,14 +1529,17 @@ public object AppActor {
             token = token,
         )
         synchronized(redemptionRetryKeys) {
-            redemptionRetryKeys[key]?.let { return it }
+            redemptionRetryKeys[key]?.let { return@withLock it }
             val bytes = ByteArray(32)
             retryKeyRandom.nextBytes(bytes)
-            return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes).also {
+            Base64.getUrlEncoder().withoutPadding().encodeToString(bytes).also {
                 redemptionRetryKeys[key] = it
             }
         }
     }
+
+    internal fun redemptionRetryKeyCountForTests(): Int =
+        synchronized(redemptionRetryKeys) { redemptionRetryKeys.size }
 
     private fun clearRedemptionRetryKeys() {
         synchronized(redemptionRetryKeys) {
@@ -1798,13 +1826,20 @@ public object AppActor {
         currentRuntime: AppActorRuntimeState,
         info: AppActorCustomerInfo,
         source: AppActorDiagnosticsDataSource? = null,
+        allowUndatedAtGeneration: Long? = null,
     ): ((AppActorCustomerInfo) -> Unit)? {
         return synchronized(this) {
             val latestRuntime = runtime
             if (latestRuntime?.sessionId != currentRuntime.sessionId) {
                 return@synchronized null
             }
-            if (info.isSnapshotOlderThan(latestRuntime.lastCustomerInfo)) return@synchronized null
+            val allowUndated = allowUndatedAtGeneration != null &&
+                latestRuntime.customerInfoGeneration == allowUndatedAtGeneration &&
+                info.snapshotDate == null &&
+                info.requestDate == null
+            if (!allowUndated && info.isSnapshotOlderThan(latestRuntime.lastCustomerInfo)) {
+                return@synchronized null
+            }
             // A 304 refresh brings the same info with only a new requestId. As on iOS that is no
             // change: the flow keeps its value, and a listener that has already been called with
             // this info isn't called again; one that re-fetches would otherwise loop.
@@ -1816,6 +1851,11 @@ public object AppActor {
                 lastCustomerInfo = if (unchanged) latestRuntime.lastCustomerInfo else info,
                 lastCustomerInfoSource = source ?: latestRuntime.lastCustomerInfoSource,
                 notifiedCustomerInfo = if (listener != null) info else latestRuntime.notifiedCustomerInfo,
+                customerInfoGeneration = if (unchanged) {
+                    latestRuntime.customerInfoGeneration
+                } else {
+                    latestRuntime.customerInfoGeneration + 1L
+                },
             )
             if (!unchanged) {
                 customerInfoStateFlow.value = info
@@ -1867,7 +1907,7 @@ public object AppActor {
         currentRuntimeSnapshot()?.bootstrapCompletionJob?.cancel()
     }
 
-    private suspend fun captureOperationSnapshot(
+    internal suspend fun captureOperationSnapshot(
         resolveAppUserId: Boolean,
         awaitBootstrapCompletion: Boolean = false,
     ): AppActorOperationSnapshot {
@@ -1980,10 +2020,14 @@ public object AppActor {
     private suspend fun persistCustomerInfoIfCurrent(
         snapshot: AppActorOperationSnapshot,
         info: AppActorCustomerInfo,
+        guard: (AppActorRuntimeState) -> Boolean = { true },
     ): Boolean {
         return transitionMutex.withLock {
             val currentRuntime = runtimeIfCurrentLocked(snapshot)?.takeIf { it.ownsCustomerInfo(info) }
                 ?: return@withLock false
+            if (!guard(currentRuntime)) {
+                return@withLock false
+            }
             persistCustomerInfoLocked(currentRuntime, info)
             true
         }
@@ -2055,6 +2099,7 @@ public object AppActor {
         info: AppActorCustomerInfo,
         source: AppActorDiagnosticsDataSource? = null,
         guard: (AppActorRuntimeState) -> Boolean = { true },
+        allowUndatedAtGeneration: Long? = null,
     ): Boolean {
         val callback = transitionMutex.withLock {
             val currentRuntime = runtimeIfCurrentLocked(snapshot)?.takeIf { it.ownsCustomerInfo(info) }
@@ -2062,7 +2107,12 @@ public object AppActor {
             if (!guard(currentRuntime)) {
                 return@withLock null
             }
-            publishCustomerInfoLocked(currentRuntime, info, source)
+            publishCustomerInfoLocked(
+                currentRuntime = currentRuntime,
+                info = info,
+                source = source,
+                allowUndatedAtGeneration = allowUndatedAtGeneration,
+            )
         }
         deliverOnMainIfCurrent(snapshot.runtime.sessionId, snapshot.epoch) {
             callback?.invoke(info)
