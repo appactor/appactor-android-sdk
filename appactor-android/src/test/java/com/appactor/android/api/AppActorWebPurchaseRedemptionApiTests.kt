@@ -343,6 +343,133 @@ class AppActorWebPurchaseRedemptionApiTests {
     }
 
     @Test
+    fun `redemption fallback replaces cached Free disk snapshot so offline getCustomerInfo stays Pro and later 200 updates`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val failCustomerGet = AtomicBoolean(false)
+        val returnUpdatedSnapshot = AtomicBoolean(false)
+        val ifNoneMatchHeaders = Collections.synchronizedList(mutableListOf<String?>())
+
+        TestBackendServer { request ->
+            val path = request.path?.substringBefore("?") ?: ""
+            when (path) {
+                "/v1/payment/identify" -> jsonResponse(
+                    """
+                        {
+                          "requestId": "req_id",
+                          "appUserId": "user_free",
+                          "snapshotDate": "2026-12-24T12:00:00Z",
+                          "requestDate": "2026-12-24T12:00:00Z",
+                          "customer": {
+                            "entitlements": {},
+                            "subscriptions": {},
+                            "nonSubscriptions": {}
+                          }
+                        }
+                    """.trimIndent(),
+                ).addHeader("ETag", "\"etag_free\"")
+                "/v1/payment/offerings" -> jsonResponse("""{"requestId":"req_off","data":{"offerings":[],"productEntitlements":{}}}""")
+                "/v1/payment/redemptions/stripe" -> jsonResponse(
+                    """
+                    {
+                      "customerInfo": {
+                        "appUserId": "user_free",
+                        "entitlements": {
+                          "pro": { "isActive": true, "store": "stripe", "productId": "pro_monthly" }
+                        },
+                        "subscriptions": {},
+                        "nonSubscriptions": {}
+                      },
+                      "syncedTransactions": 1,
+                      "ownershipTransferred": false,
+                      "requestId": "req_redeem"
+                    }
+                    """.trimIndent(),
+                )
+                "/v1/customers/user_free" -> {
+                    ifNoneMatchHeaders += request.getHeader("If-None-Match")
+                    when {
+                        failCustomerGet.get() ->
+                            jsonResponse("""{"error":{"code":"INTERNAL_ERROR"},"requestId":"r_500"}""", statusCode = 500)
+                        returnUpdatedSnapshot.get() -> jsonResponse(
+                            """
+                                {
+                                  "requestId": "req_cust_pro",
+                                  "appUserId": "user_free",
+                                  "snapshotDate": "2026-12-24T12:05:00Z",
+                                  "requestDate": "2026-12-24T12:05:00Z",
+                                  "customer": {
+                                    "managementUrl": "https://billing.stripe.com/portal",
+                                    "entitlements": {
+                                      "pro": { "isActive": true, "store": "stripe", "productId": "pro_monthly" }
+                                    },
+                                    "subscriptions": {},
+                                    "nonSubscriptions": {}
+                                  }
+                                }
+                            """.trimIndent(),
+                        ).addHeader("ETag", "\"etag_pro\"")
+                        else -> jsonResponse(
+                            """
+                                {
+                                  "requestId": "req_cust_free",
+                                  "appUserId": "user_free",
+                                  "snapshotDate": "2026-12-24T12:00:00Z",
+                                  "requestDate": "2026-12-24T12:00:00Z",
+                                  "customer": {
+                                    "entitlements": {},
+                                    "subscriptions": {},
+                                    "nonSubscriptions": {}
+                                  }
+                                }
+                            """.trimIndent(),
+                        ).addHeader("ETag", "\"etag_free\"")
+                    }
+                }
+                else -> jsonResponse("""{"error":{"code":"NOT_FOUND"}}""", statusCode = 404)
+            }
+        }.use { server ->
+            AppActor.configure(
+                AppActorConfiguration(
+                    context = context,
+                    apiKey = "pk_test_fallback_disk_cache",
+                    appUserId = "user_free",
+                    baseUrl = server.baseUrl,
+                    options = testOptionsForLocalBackend(),
+                ),
+            )
+            AppActor.awaitBootstrapForTests()
+            assertNotNull(AppActor.customerInfo.snapshotDate)
+            assertTrue(AppActor.customerInfo.activeEntitlementKeys.isEmpty())
+
+            failCustomerGet.set(true)
+            ifNoneMatchHeaders.clear()
+            val redemption = requireNotNull(AppActorWebPurchaseRedemption.fromToken(token))
+            val result = AppActor.redeemWebPurchase(redemption)
+            assertTrue(result is AppActorWebPurchaseRedemptionResult.Success)
+            assertTrue(AppActor.customerInfo.hasActiveEntitlement("pro"))
+
+            val offlineInfo = AppActor.getCustomerInfo()
+            assertTrue(ifNoneMatchHeaders.isNotEmpty())
+            assertTrue(ifNoneMatchHeaders.all { it == null })
+            assertTrue(offlineInfo.hasActiveEntitlement("pro"))
+            assertTrue(AppActor.customerInfo.hasActiveEntitlement("pro"))
+            assertTrue(AppActor.customerInfoFlow.value.hasActiveEntitlement("pro"))
+
+            val countBeforeRefresh = ifNoneMatchHeaders.size
+            failCustomerGet.set(false)
+            returnUpdatedSnapshot.set(true)
+            val refreshedInfo = AppActor.getCustomerInfo()
+            assertTrue(ifNoneMatchHeaders.size > countBeforeRefresh)
+            assertTrue(ifNoneMatchHeaders.all { it == null })
+            assertEquals("https://billing.stripe.com/portal", refreshedInfo.managementUrl)
+            assertNotNull(refreshedInfo.snapshotDate)
+            assertTrue(refreshedInfo.hasActiveEntitlement("pro"))
+            assertEquals("https://billing.stripe.com/portal", AppActor.customerInfo.managementUrl)
+            assertEquals(refreshedInfo.snapshotDate, AppActor.customerInfo.snapshotDate)
+        }
+    }
+
+    @Test
     fun `stale snapshot after logOut or reset does not insert retryKey`() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
 

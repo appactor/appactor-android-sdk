@@ -13,6 +13,7 @@ import com.appactor.android.backend.client.AppActorExperimentStickyAction
 import com.appactor.android.backend.client.AppActorResponseSignatureVerifier
 import com.appactor.android.backend.dto.AppActorOfferingsEnvelopeDTO
 import com.appactor.android.backend.dto.decodeFallbackOfferings
+import com.appactor.android.backend.mappers.toModel
 import com.appactor.android.billing.AppActorStoreAdapter
 import com.appactor.android.billing.AppActorStorePurchase
 import com.appactor.android.billing.GooglePlayStoreAdapter
@@ -1476,11 +1477,11 @@ public object AppActor {
                         return@executeWrite stateChangedError()
                     }
                     throwIfCancellation(throwable)
-                    snapshot.runtime.customerManager.resetFreshness(snapshot.appUserId)
-                    val fallback = body.customerInfo.toCustomerInfo(
+                    val fallbackEnvelope = body.customerInfo.toCustomerEnvelope(
                         fallbackAppUserId = snapshot.appUserId,
                         requestId = body.requestId ?: response.requestId,
-                    ).copy(
+                    )
+                    val fallback = fallbackEnvelope.toModel().copy(
                         verification = if (response.signatureVerified) {
                             AppActorVerificationResult.Verified
                         } else {
@@ -1488,17 +1489,31 @@ public object AppActor {
                         },
                     )
                     val startGeneration = snapshot.runtime.customerInfoGeneration
-                    val canApplyFallback: (AppActorRuntimeState) -> Boolean = {
-                        it.customerInfoGeneration == startGeneration
-                    }
-                    if (persistCustomerInfoIfCurrent(snapshot, fallback, guard = canApplyFallback)) {
-                        publishCustomerInfoIfCurrent(
-                            snapshot = snapshot,
+                    val callback = transitionMutex.withLock {
+                        val currentRuntime = runtimeIfCurrentLocked(snapshot)
+                            ?.takeIf { it.identityStore.currentAppUserId == snapshot.appUserId }
+                            ?: return@withLock null
+                        if (!currentRuntime.ownsCustomerInfo(fallback) ||
+                            currentRuntime.customerInfoGeneration != startGeneration
+                        ) {
+                            currentRuntime.customerManager.resetFreshness(snapshot.appUserId)
+                            return@withLock null
+                        }
+                        currentRuntime.customerManager.replaceCacheWithFallback(
+                            appUserId = snapshot.appUserId,
+                            envelope = fallbackEnvelope,
+                            verified = response.signatureVerified,
+                        )
+                        persistCustomerInfoLocked(currentRuntime, fallback)
+                        publishCustomerInfoLocked(
+                            currentRuntime = currentRuntime,
                             info = fallback,
                             source = AppActorDiagnosticsDataSource.Network,
-                            guard = canApplyFallback,
                             allowUndatedAtGeneration = startGeneration,
                         )
+                    }
+                    deliverOnMainIfCurrent(snapshot.runtime.sessionId, snapshot.epoch) {
+                        callback?.invoke(fallback)
                     }
                     if (!isRedemptionSnapshotCurrent(snapshot)) {
                         return@executeWrite stateChangedError()

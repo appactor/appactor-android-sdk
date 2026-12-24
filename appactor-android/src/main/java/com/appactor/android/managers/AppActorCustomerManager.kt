@@ -298,6 +298,31 @@ internal class AppActorCustomerManager(
         cacheStore.resetFreshness(appUserId)
     }
 
+    internal fun replaceCacheWithFallback(
+        appUserId: String,
+        envelope: AppActorCustomerEnvelopeDTO,
+        verified: Boolean,
+    ) {
+        synchronized(cacheLock) {
+            clearGeneration[appUserId] = (clearGeneration[appUserId] ?: 0L) + 1
+            inFlight.remove(appUserId)?.cancel()
+            forcedGets.filterValues { it == appUserId }.keys.forEach { it.cancel() }
+            cacheStore.clear(appUserId)
+            val info = envelope.toModel(productEntitlements = offeringsManager.currentProductEntitlements())
+                .copy(verification = AppActorVerificationResult.from(verified))
+            cacheStore.save(
+                appUserId = appUserId,
+                payload = AppActorBackendJson.instance.encodeToString(envelope.copy(appUserId = appUserId)),
+                eTag = null,
+                verified = verified,
+                customerPollTtl = (envelope.recommendedRefreshSeconds ?: defaultPollSeconds(appUserId, info))
+                    .coerceIn(300L, 86400L),
+            )
+            cacheStore.resetFreshness(appUserId)
+            lastLoadSource = AppActorDiagnosticsDataSource.Network
+        }
+    }
+
     fun clearCache(appUserId: String) = invalidateCustomerInfoCache(appUserId)
 
     internal fun invalidateCustomerInfoCache(appUserId: String) {
