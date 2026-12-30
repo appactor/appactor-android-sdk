@@ -243,13 +243,6 @@ class AppActorUiPublicSurfaceTest {
             sourceNodeId = "b2",
         )
 
-        // Legacy requestPermission is a forward-compatible no-op.
-        val legacyPerm = session.dispatchTapAction(
-            buildJsonObject { put("type", "requestPermission"); put("permission", "Notifications") },
-            sourceNodeId = "b_known_perm",
-        )
-        assertEquals(ScreenActionDeliveryStatus.COMPLETED, legacyPerm.status)
-
         // Cross-flow navigation, offer code redemption, manage subscriptions fallthrough, and restore.
         session.dispatchTapAction(
             buildJsonObject { put("type", "navigate"); put("flow", "upgrade_flow") },

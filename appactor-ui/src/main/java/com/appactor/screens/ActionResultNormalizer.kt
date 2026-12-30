@@ -7,20 +7,6 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 
-internal enum class PermissionResultStatus(internal val wireValue: String) {
-    GRANTED("granted"),
-    DENIED("denied"),
-    CANCELLED("cancelled"),
-    RESTRICTED("restricted"),
-    UNAVAILABLE("unavailable"),
-    ;
-
-    internal companion object {
-        private val byWire: Map<String, PermissionResultStatus> = entries.associateBy { it.wireValue }
-        internal fun fromWireValue(value: String?): PermissionResultStatus? = byWire[value]
-    }
-}
-
 internal enum class ActionResultStatus(internal val wireValue: String) {
     COMPLETED("completed"),
     DENIED("denied"),
@@ -37,18 +23,10 @@ internal enum class ActionResultStatus(internal val wireValue: String) {
     }
 }
 
-internal data class NormalizedPermissionResult(
-    internal val ok: Boolean,
-    internal val permission: String?,
-    internal val status: PermissionResultStatus,
-    internal val kind: String = "permission",
-)
-
 internal data class NormalizedDispatchResult(
     internal val handled: Boolean,
     internal val status: ActionResultStatus,
     internal val actionType: String?,
-    internal val ok: Boolean? = null,
     internal val result: Any? = null,
     internal val error: Throwable? = null,
 )
@@ -57,14 +35,6 @@ internal data class NormalizedDispatchResult(
  * Action URL validator and outcome normalizer for screen actions.
  */
 internal object ActionResultNormalizer {
-    internal val PERMISSION_KINDS: Set<String> = setOf(
-        "notifications",
-        "tracking",
-        "camera",
-        "photos",
-        "location",
-    )
-
     internal val ACTION_HANDLERS: Map<String, String> = mapOf(
         "purchase" to "onPurchase",
         "select" to "onSelect",
@@ -78,8 +48,6 @@ internal object ActionResultNormalizer {
         "customAction" to "onCustomAction",
         "deepLink" to "onDeepLink",
         "haptic" to "onHaptic",
-        "requestPermission" to "onRequestPermission",
-        "requestReview" to "onRequestReview",
         "redeemOfferCode" to "onRedeemOfferCode",
         "manageSubscriptions" to "onManageSubscriptions",
     )
@@ -195,51 +163,6 @@ internal object ActionResultNormalizer {
     }
 
     /**
-     * Normalizes a raw host permission outcome, keeping `denied` and `cancelled` strictly distinct.
-     */
-    internal fun normalizePermissionResult(
-        rawStatus: String?,
-        permission: String? = null,
-    ): NormalizedPermissionResult {
-        val status = PermissionResultStatus.fromWireValue(rawStatus) ?: PermissionResultStatus.UNAVAILABLE
-        val validPermission = permission?.takeIf { it in PERMISSION_KINDS }
-        return NormalizedPermissionResult(
-            ok = status == PermissionResultStatus.GRANTED,
-            permission = validPermission,
-            status = status,
-        )
-    }
-
-    /**
-     * Normalizes a raw host permission outcome from any supported type including [JsonPrimitive],
-     * [JsonObject], [JsonNull], [Map], [String], [PermissionResultStatus], or [NormalizedPermissionResult].
-     * Explicit `"permission": null` / [JsonNull] stays `null` instead of falling back to [permission].
-     */
-    internal fun normalizePermissionResult(
-        raw: Any?,
-        permission: String? = null,
-    ): NormalizedPermissionResult = when (raw) {
-        is NormalizedPermissionResult -> normalizePermissionResult(
-            rawStatus = raw.status.wireValue,
-            permission = raw.permission ?: permission,
-        )
-        is PermissionResultStatus -> normalizePermissionResult(raw.wireValue, permission)
-        is String -> normalizePermissionResult(raw, permission)
-        is JsonNull, null -> normalizePermissionResult(rawStatus = null, permission = permission)
-        is JsonPrimitive -> normalizePermissionResult(rawStatus = unwrapStringOrNull(raw), permission = permission)
-        is Map<*, *> -> {
-            val rawStatus = unwrapStringOrNull(raw["status"])
-            val rawPermission = if (raw.containsKey("permission")) {
-                unwrapStringOrNull(raw["permission"])
-            } else {
-                permission
-            }
-            normalizePermissionResult(rawStatus = rawStatus, permission = rawPermission)
-        }
-        else -> normalizePermissionResult(rawStatus = null, permission = permission)
-    }
-
-    /**
      * Safely dispatches/normalizes a resolved tap action against optional host handler callbacks.
      */
     internal fun dispatchAction(
@@ -278,9 +201,8 @@ internal object ActionResultNormalizer {
             actionType = actionType,
         )
 
-        val permission = (action["permission"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
         return try {
-            finalizeOutcome(actionType, permission, handler(action))
+            finalizeOutcome(actionType, handler(action))
         } catch (t: Throwable) {
             NormalizedDispatchResult(
                 handled = true,
@@ -293,57 +215,26 @@ internal object ActionResultNormalizer {
 
     private fun finalizeOutcome(
         actionType: String,
-        actionPermission: String?,
         outcome: Any?,
     ): NormalizedDispatchResult {
-        if (actionType == "requestPermission") {
-            val normalized = normalizePermissionResult(outcome, actionPermission)
-            val status = if (normalized.status == PermissionResultStatus.GRANTED) {
-                ActionResultStatus.COMPLETED
-            } else {
-                ActionResultStatus.fromWireValue(normalized.status.wireValue) ?: ActionResultStatus.UNAVAILABLE
-            }
-            return NormalizedDispatchResult(
-                handled = true,
-                status = status,
-                actionType = actionType,
-                ok = normalized.ok,
-                result = normalized,
-            )
-        }
+        fun normalizeStatus(status: ActionResultStatus?): ActionResultStatus =
+            status?.takeUnless { it == ActionResultStatus.RESTRICTED && actionType != "customAction" }
+                ?: ActionResultStatus.COMPLETED
 
         if (outcome == null || outcome is JsonNull) {
             return NormalizedDispatchResult(handled = true, status = ActionResultStatus.COMPLETED, actionType = actionType)
         }
         if (outcome is ActionResultStatus) {
-            val status = if (outcome == ActionResultStatus.RESTRICTED) ActionResultStatus.COMPLETED else outcome
+            return NormalizedDispatchResult(handled = true, status = normalizeStatus(outcome), actionType = actionType)
+        }
+        val wireStatus = unwrapStringOrNull(outcome)
+        if (wireStatus != null) {
+            val status = normalizeStatus(ActionResultStatus.fromWireValue(wireStatus))
             return NormalizedDispatchResult(handled = true, status = status, actionType = actionType)
-        }
-        if (outcome is String) {
-            val parsed = ActionResultStatus.fromWireValue(outcome)
-                ?.takeUnless { it == ActionResultStatus.RESTRICTED }
-                ?: ActionResultStatus.COMPLETED
-            return NormalizedDispatchResult(handled = true, status = parsed, actionType = actionType)
-        }
-        if (outcome is JsonPrimitive) {
-            if (outcome.isString) {
-                val parsed = ActionResultStatus.fromWireValue(outcome.content)
-                    ?.takeUnless { it == ActionResultStatus.RESTRICTED }
-                    ?: ActionResultStatus.COMPLETED
-                return NormalizedDispatchResult(handled = true, status = parsed, actionType = actionType)
-            }
-            return NormalizedDispatchResult(
-                handled = true,
-                status = ActionResultStatus.COMPLETED,
-                actionType = actionType,
-                result = outcome,
-            )
         }
         if (outcome is Map<*, *> && outcome.containsKey("status")) {
             val rawStatus = unwrapStringOrNull(outcome["status"])
-            val status = ActionResultStatus.fromWireValue(rawStatus)
-                ?.takeUnless { it == ActionResultStatus.RESTRICTED }
-                ?: ActionResultStatus.COMPLETED
+            val status = normalizeStatus(ActionResultStatus.fromWireValue(rawStatus))
             val result = if (outcome.containsKey("result")) outcome["result"] else outcome
             return NormalizedDispatchResult(
                 handled = true,
