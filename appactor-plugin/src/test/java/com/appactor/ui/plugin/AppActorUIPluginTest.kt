@@ -163,7 +163,6 @@ class AppActorUIPluginTest {
             setOf(
                 UiPluginModels.EVENT_SCREEN_EVENT,
                 UiPluginModels.EVENT_SCREEN_ACTION_REQUESTED,
-                UiPluginModels.EVENT_SCREEN_PERMISSION_REQUESTED,
                 UiPluginModels.EVENT_SCREEN_URL_OPEN_REQUESTED,
             ),
             contractEvents,
@@ -346,7 +345,7 @@ class AppActorUIPluginTest {
     }
 
     @Test
-    fun `permission bridge routes act as validating no-op stubs and url handler supports single completion`() = runBlocking {
+    fun `url handler supports single completion`() = runBlocking {
         val host = FakeHost()
         val events = CopyOnWriteArrayList<Pair<String, JsonObject>>()
         val listener = UiPluginEventListener { name, json ->
@@ -354,29 +353,6 @@ class AppActorUIPluginTest {
         }
         val router = UiPluginRouter(activityProvider = { null }, listenerProvider = { listener }, host = host)
 
-        assertEquals("""{"success":true}""", router.route("set_permission_handler_enabled", """{"enabled":true}"""))
-        assertEquals("""{"success":true}""", router.route("set_permission_handler_enabled", """{"enabled":false}"""))
-        assertEquals(
-            1002,
-            parse(router.route("set_permission_handler_enabled", """{"enabled":"yes"}"""))
-                .getValue("error").jsonObject.getValue("code").jsonPrimitive.int,
-        )
-        assertFalse(
-            parse(router.route("complete_permission_request", """{"call_id":"p1","status":"granted"}"""))
-                .getValue("success").jsonObject.getValue("accepted").jsonPrimitive.boolean,
-        )
-        assertEquals(
-            1002,
-            parse(router.route("complete_permission_request", """{"call_id":"   ","status":"granted"}"""))
-                .getValue("error").jsonObject.getValue("code").jsonPrimitive.int,
-        )
-        assertEquals(
-            1002,
-            parse(router.route("complete_permission_request", """{"call_id":"p1","status":"invalid"}"""))
-                .getValue("error").jsonObject.getValue("code").jsonPrimitive.int,
-        )
-
-        events.clear()
         assertEquals("""{"success":true}""", router.route("set_url_opener_enabled", """{"enabled":true}"""))
         val opener = requireNotNull(host.urlOpener)
         val urlJob = async {
