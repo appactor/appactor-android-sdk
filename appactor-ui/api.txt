@@ -1,0 +1,252 @@
+// Signature format: 4.0
+package com.appactor.ui {
+
+  public final class AppActorScreenEmbedKt {
+    method @androidx.compose.runtime.Composable public static void AppActorScreen(String placementKey, optional androidx.compose.ui.Modifier modifier, optional java.util.Map<java.lang.String,? extends com.appactor.android.models.AppActorAttributeValue> attributes, optional Long? timeoutMs, optional boolean dismissOnPurchase, optional kotlin.jvm.functions.Function1<? super com.appactor.ui.ScreenEvent,kotlin.Unit>? onEvent, optional kotlin.jvm.functions.Function1<? super com.appactor.ui.ScreenError,kotlin.Unit>? onError);
+  }
+
+  public final class AppActorScreenView extends androidx.compose.ui.platform.AbstractComposeView {
+    ctor public AppActorScreenView(android.content.Context context);
+    ctor public AppActorScreenView(android.content.Context context, optional android.util.AttributeSet? attrs);
+    ctor public AppActorScreenView(android.content.Context context, optional android.util.AttributeSet? attrs, optional int defStyleAttr);
+    ctor public AppActorScreenView(android.content.Context context, String placementKey, optional java.util.Map<java.lang.String,? extends com.appactor.android.models.AppActorAttributeValue> attributes, optional Long? timeoutMs, optional boolean dismissOnPurchase, optional kotlin.jvm.functions.Function1<? super com.appactor.ui.ScreenEvent,kotlin.Unit>? onEvent, optional kotlin.jvm.functions.Function1<? super com.appactor.ui.ScreenError,kotlin.Unit>? onError);
+    method @androidx.compose.runtime.Composable public void Content();
+    method public void load(String placementKey, optional java.util.Map<java.lang.String,? extends com.appactor.android.models.AppActorAttributeValue> attributes, optional Long? timeoutMs, optional boolean dismissOnPurchase, optional kotlin.jvm.functions.Function1<? super com.appactor.ui.ScreenEvent,kotlin.Unit>? onEvent, optional kotlin.jvm.functions.Function1<? super com.appactor.ui.ScreenError,kotlin.Unit>? onError);
+  }
+
+  public final class AppActorUI {
+    method public void configure(optional com.appactor.ui.ScreenEnvironment? environment, optional String? appId, optional java.util.Map<java.lang.String,byte[]> fallbackScreens);
+    method public void dismiss();
+    method public kotlin.jvm.functions.Function2<java.lang.String?,com.appactor.ui.ScreenEvent,kotlin.Unit>? getOnEvent();
+    method public boolean isPresenting();
+    method public suspend Object? preloadPlacement(String placementKey, optional java.util.Map<java.lang.String,? extends com.appactor.android.models.AppActorAttributeValue> attributes, optional Long? timeoutMs, kotlin.coroutines.Continuation<? super com.appactor.ui.ScreenOperationResult<? extends kotlin.Unit>>);
+    method public suspend Object? presentPlacement(android.app.Activity activity, String placementKey, optional java.util.Map<java.lang.String,? extends com.appactor.android.models.AppActorAttributeValue> attributes, optional Long? timeoutMs, optional boolean dismissOnPurchase, optional kotlin.jvm.functions.Function1<? super com.appactor.ui.ScreenEvent,kotlin.Unit>? onEvent, kotlin.coroutines.Continuation<? super com.appactor.ui.ScreenOperationResult<? extends kotlin.Unit>>);
+    method public suspend Object? presentPlacementIfNeeded(android.app.Activity activity, String placementKey, String requiredEntitlement, optional java.util.Map<java.lang.String,? extends com.appactor.android.models.AppActorAttributeValue> attributes, optional Long? timeoutMs, optional boolean dismissOnPurchase, optional kotlin.jvm.functions.Function1<? super com.appactor.ui.ScreenEvent,kotlin.Unit>? onEvent, kotlin.coroutines.Continuation<? super com.appactor.ui.ScreenOperationResult<? extends kotlin.Unit>>);
+    method public suspend Object? presentPreview(android.app.Activity activity, String tokenOrUrl, optional Long? timeoutMs, optional boolean dismissOnPurchase, optional kotlin.jvm.functions.Function1<? super com.appactor.ui.ScreenEvent,kotlin.Unit>? onEvent, kotlin.coroutines.Continuation<? super com.appactor.ui.ScreenOperationResult<? extends kotlin.Unit>>);
+    method public AutoCloseable registerScreenAction(String name, com.appactor.ui.ScreenCustomActionHandler handler);
+    method public AutoCloseable registerUrlOpener(com.appactor.ui.ScreenUrlOpener? opener);
+    method public void setOnEvent(kotlin.jvm.functions.Function2<? super java.lang.String?,? super com.appactor.ui.ScreenEvent,kotlin.Unit>?);
+    property public final boolean isPresenting;
+    property public final kotlin.jvm.functions.Function2<java.lang.String?,com.appactor.ui.ScreenEvent,kotlin.Unit>? onEvent;
+    field public static final com.appactor.ui.AppActorUI INSTANCE;
+  }
+
+  public final class AppActorUIKt {
+    method @androidx.compose.runtime.Composable public static void PresentAppActorScreenIfNeeded(String placementKey, String requiredEntitlement, optional java.util.Map<java.lang.String,? extends com.appactor.android.models.AppActorAttributeValue> attributes, optional Long? timeoutMs, optional boolean dismissOnPurchase, optional kotlin.jvm.functions.Function1<? super com.appactor.ui.ScreenEvent,kotlin.Unit>? onEvent, optional kotlin.jvm.functions.Function1<? super com.appactor.ui.ScreenOperationResult<kotlin.Unit>,kotlin.Unit>? onResult);
+  }
+
+  public final class ScreenActionContext {
+    ctor public ScreenActionContext(String name, optional String? screenId, optional String? payload);
+    method public String getName();
+    method public String? getPayload();
+    method public String? getScreenId();
+    property public final String name;
+    property public final String? payload;
+    property public final String? screenId;
+  }
+
+  public fun interface ScreenCustomActionHandler {
+    method public suspend Object? handle(com.appactor.ui.ScreenActionContext context, kotlin.coroutines.Continuation<? super com.appactor.ui.ScreenCustomActionResult>);
+  }
+
+  public sealed interface ScreenCustomActionResult {
+  }
+
+  public static final class ScreenCustomActionResult.Cancelled implements com.appactor.ui.ScreenCustomActionResult {
+    field public static final com.appactor.ui.ScreenCustomActionResult.Cancelled INSTANCE;
+  }
+
+  public static final class ScreenCustomActionResult.Completed implements com.appactor.ui.ScreenCustomActionResult {
+    ctor public ScreenCustomActionResult.Completed(optional String? value);
+    method public String? getValue();
+    property public final String? value;
+  }
+
+  public static final class ScreenCustomActionResult.Denied implements com.appactor.ui.ScreenCustomActionResult {
+    field public static final com.appactor.ui.ScreenCustomActionResult.Denied INSTANCE;
+  }
+
+  public static final class ScreenCustomActionResult.Failed implements com.appactor.ui.ScreenCustomActionResult {
+    ctor public ScreenCustomActionResult.Failed(optional String? message);
+    method public String? getMessage();
+    property public final String? message;
+  }
+
+  public static final class ScreenCustomActionResult.Ignored implements com.appactor.ui.ScreenCustomActionResult {
+    field public static final com.appactor.ui.ScreenCustomActionResult.Ignored INSTANCE;
+  }
+
+  public static final class ScreenCustomActionResult.Restricted implements com.appactor.ui.ScreenCustomActionResult {
+    field public static final com.appactor.ui.ScreenCustomActionResult.Restricted INSTANCE;
+  }
+
+  public static final class ScreenCustomActionResult.Unavailable implements com.appactor.ui.ScreenCustomActionResult {
+    field public static final com.appactor.ui.ScreenCustomActionResult.Unavailable INSTANCE;
+  }
+
+  public enum ScreenEnvironment {
+    enum_constant public static final com.appactor.ui.ScreenEnvironment PRODUCTION;
+    enum_constant public static final com.appactor.ui.ScreenEnvironment SANDBOX;
+  }
+
+  public sealed interface ScreenError {
+  }
+
+  public static final class ScreenError.AlreadyPresented implements com.appactor.ui.ScreenError {
+    field public static final com.appactor.ui.ScreenError.AlreadyPresented INSTANCE;
+  }
+
+  public static final class ScreenError.Failed implements com.appactor.ui.ScreenError {
+    ctor public ScreenError.Failed(String message);
+    method public String getMessage();
+    property public final String message;
+  }
+
+  public static final class ScreenError.NoPresenter implements com.appactor.ui.ScreenError {
+    field public static final com.appactor.ui.ScreenError.NoPresenter INSTANCE;
+  }
+
+  public static final class ScreenError.NotConfigured implements com.appactor.ui.ScreenError {
+    field public static final com.appactor.ui.ScreenError.NotConfigured INSTANCE;
+  }
+
+  public static final class ScreenError.Skipped implements com.appactor.ui.ScreenError {
+    ctor public ScreenError.Skipped(String reason);
+    method public String getReason();
+    property public final String reason;
+  }
+
+  public static final class ScreenError.Timeout implements com.appactor.ui.ScreenError {
+    field public static final com.appactor.ui.ScreenError.Timeout INSTANCE;
+  }
+
+  public sealed interface ScreenEvent {
+  }
+
+  public static final class ScreenEvent.CustomAction implements com.appactor.ui.ScreenEvent {
+    ctor public ScreenEvent.CustomAction(String name, optional String? payload);
+    method public String getName();
+    method public String? getPayload();
+    property public final String name;
+    property public final String? payload;
+  }
+
+  public static final class ScreenEvent.CustomActionCompleted implements com.appactor.ui.ScreenEvent {
+    ctor public ScreenEvent.CustomActionCompleted(String name, optional String? value);
+    method public String getName();
+    method public String? getValue();
+    property public final String name;
+    property public final String? value;
+  }
+
+  public static final class ScreenEvent.CustomActionFailed implements com.appactor.ui.ScreenEvent {
+    ctor public ScreenEvent.CustomActionFailed(String name, optional String? message);
+    method public String? getMessage();
+    method public String getName();
+    property public final String? message;
+    property public final String name;
+  }
+
+  public static final class ScreenEvent.Dismissed implements com.appactor.ui.ScreenEvent {
+    field public static final com.appactor.ui.ScreenEvent.Dismissed INSTANCE;
+  }
+
+  public static final class ScreenEvent.FlowRequested implements com.appactor.ui.ScreenEvent {
+    ctor public ScreenEvent.FlowRequested(String flowId);
+    method public String getFlowId();
+    property public final String flowId;
+  }
+
+  public static final class ScreenEvent.ManageSubscriptionsRequested implements com.appactor.ui.ScreenEvent {
+    field public static final com.appactor.ui.ScreenEvent.ManageSubscriptionsRequested INSTANCE;
+  }
+
+  public static final class ScreenEvent.OfferCodeRedemptionRequested implements com.appactor.ui.ScreenEvent {
+    field public static final com.appactor.ui.ScreenEvent.OfferCodeRedemptionRequested INSTANCE;
+  }
+
+  public static final class ScreenEvent.Presented implements com.appactor.ui.ScreenEvent {
+    field public static final com.appactor.ui.ScreenEvent.Presented INSTANCE;
+  }
+
+  public static final class ScreenEvent.Purchase implements com.appactor.ui.ScreenEvent {
+    ctor public ScreenEvent.Purchase(com.appactor.ui.ScreenPurchaseOutcome outcome);
+    method public com.appactor.ui.ScreenPurchaseOutcome getOutcome();
+    property public final com.appactor.ui.ScreenPurchaseOutcome outcome;
+  }
+
+  public static final class ScreenEvent.Restore implements com.appactor.ui.ScreenEvent {
+    ctor public ScreenEvent.Restore(com.appactor.ui.ScreenRestoreOutcome outcome);
+    method public com.appactor.ui.ScreenRestoreOutcome getOutcome();
+    property public final com.appactor.ui.ScreenRestoreOutcome outcome;
+  }
+
+  public sealed interface ScreenOperationResult<T> {
+  }
+
+  public static final class ScreenOperationResult.Failure implements com.appactor.ui.ScreenOperationResult {
+    ctor public ScreenOperationResult.Failure(com.appactor.ui.ScreenError error);
+    method public com.appactor.ui.ScreenError getError();
+    property public final com.appactor.ui.ScreenError error;
+  }
+
+  public static final class ScreenOperationResult.Success<T> implements com.appactor.ui.ScreenOperationResult<T> {
+    ctor public ScreenOperationResult.Success(T value);
+    method public T getValue();
+    property public final T value;
+  }
+
+  public sealed interface ScreenPurchaseOutcome {
+  }
+
+  public static final class ScreenPurchaseOutcome.Cancelled implements com.appactor.ui.ScreenPurchaseOutcome {
+    field public static final com.appactor.ui.ScreenPurchaseOutcome.Cancelled INSTANCE;
+  }
+
+  public static final class ScreenPurchaseOutcome.Failed implements com.appactor.ui.ScreenPurchaseOutcome {
+    ctor public ScreenPurchaseOutcome.Failed(String message, optional String? code);
+    method public String? getCode();
+    method public String getMessage();
+    property public final String? code;
+    property public final String message;
+  }
+
+  public static final class ScreenPurchaseOutcome.Pending implements com.appactor.ui.ScreenPurchaseOutcome {
+    field public static final com.appactor.ui.ScreenPurchaseOutcome.Pending INSTANCE;
+  }
+
+  public static final class ScreenPurchaseOutcome.Queued implements com.appactor.ui.ScreenPurchaseOutcome {
+    ctor public ScreenPurchaseOutcome.Queued(optional String? productId);
+    method public String? getProductId();
+    property public final String? productId;
+  }
+
+  public static final class ScreenPurchaseOutcome.Success implements com.appactor.ui.ScreenPurchaseOutcome {
+    ctor public ScreenPurchaseOutcome.Success(optional java.util.Set<java.lang.String> activeEntitlementKeys, optional String? productId);
+    method public java.util.Set<java.lang.String> getActiveEntitlementKeys();
+    method public String? getProductId();
+    property public final java.util.Set<java.lang.String> activeEntitlementKeys;
+    property public final String? productId;
+  }
+
+  public sealed interface ScreenRestoreOutcome {
+  }
+
+  public static final class ScreenRestoreOutcome.Failed implements com.appactor.ui.ScreenRestoreOutcome {
+    ctor public ScreenRestoreOutcome.Failed(String message);
+    method public String getMessage();
+    property public final String message;
+  }
+
+  public static final class ScreenRestoreOutcome.Success implements com.appactor.ui.ScreenRestoreOutcome {
+    ctor public ScreenRestoreOutcome.Success(optional java.util.Set<java.lang.String> activeEntitlementKeys);
+    method public java.util.Set<java.lang.String> getActiveEntitlementKeys();
+    property public final java.util.Set<java.lang.String> activeEntitlementKeys;
+  }
+
+  public fun interface ScreenUrlOpener {
+    method public suspend Object? open(String url, boolean isDeepLink, com.appactor.ui.ScreenActionContext context, kotlin.coroutines.Continuation<? super java.lang.Boolean>);
+  }
+
+}
+

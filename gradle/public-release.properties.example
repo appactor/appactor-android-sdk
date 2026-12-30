@@ -1,0 +1,19 @@
+# Copy these into an untracked Gradle properties file or inject them from CI.
+# Never commit real credentials or signing keys.
+
+POM_SCM_URL=https://github.com/appactor/appactor-android-sdk
+POM_SCM_CONNECTION=scm:git:https://github.com/appactor/appactor-android-sdk.git
+POM_SCM_DEV_CONNECTION=scm:git:ssh://git@github.com/appactor/appactor-android-sdk.git
+POM_LICENSE_NAME=MIT
+POM_LICENSE_URL=https://opensource.org/licenses/MIT
+POM_DEVELOPER_ID=appactor
+POM_DEVELOPER_NAME=AppActor
+POM_DEVELOPER_EMAIL=engineering@appactor.com
+
+appactorReleaseRepositoryUrl=https://repo.example.com/releases
+appactorReleaseRepositoryUsername=release-user
+appactorReleaseRepositoryPassword=release-password
+
+signingInMemoryKeyId=
+signingInMemoryKey=
+signingInMemoryKeyPassword=
