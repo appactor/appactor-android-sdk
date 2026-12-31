@@ -36,8 +36,10 @@ import com.appactor.screens.ScreenRepository
 import com.appactor.screens.ScreenTelemetryQueue
 import com.appactor.screens.ScreenTextDirection
 import com.appactor.screens.StoreWords
+import com.appactor.screens.currentValidManifest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -127,6 +129,7 @@ public object AppActorUI {
         val flushController: ScreenTelemetryFlushController,
     ) {
         fun close() {
+            repository.backgroundScope.cancel()
             flushController.close()
             telemetryQueue.close()
         }
@@ -197,7 +200,7 @@ public object AppActorUI {
         val copiedFallbacks = copyFallbackScreens(fallbackScreens)
         val normalizedAppId = appId?.trim()?.takeIf { it.isNotEmpty() }
         val current = configuration
-        this.configuration = ScreenRuntimeConfiguration(
+        val config = ScreenRuntimeConfiguration(
             environment = environment,
             appId = normalizedAppId,
             coldStartDeadlineMs = current.coldStartDeadlineMs,
@@ -207,7 +210,17 @@ public object AppActorUI {
             autoWarmIdlePlacements = true,
             version = configVersionCounter.incrementAndGet(),
         )
+        configuration = config
         resetRuntimeHolder()
+
+        val context = AppActorScreensSpi.applicationContext() ?: return
+        preloadScheduler.scope.launch {
+            val snapshot = AppActorScreensSpi.runtimeSnapshot() ?: return@launch
+            synchronized(runtimeLock) {
+                if (configuration !== config || snapshot.operationEpoch != AppActorScreensSpi.operationEpoch) return@launch
+                runtimeFor(context, snapshot)
+            }
+        }
     }
 
     internal fun configureForTesting(
@@ -950,6 +963,12 @@ public object AppActorUI {
         previous?.close()
         created.flushController.start()
         created.telemetryQueue.flushAsync(bypassBackoff = false)
+        if (config.autoWarmIdlePlacements && env != InternalScreenEnvironment.PREVIEW) {
+            created.repository.backgroundScope.launch {
+                // A valid disk manifest needs no startup work, including near-expiry pack refreshes.
+                if (created.repository.currentValidManifest() == null) created.repository.loadManifest()
+            }
+        }
         return created
     }
 

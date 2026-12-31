@@ -7,6 +7,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
@@ -557,6 +558,33 @@ class ScreenTelemetryQueueTest {
         assertFalse(ScreenStorageNamespace(tempDir, ScreenTestFixtures.API_KEY, ScreenEnvironment.PREVIEW).telemetryQueueFile.exists())
         previewQueue.close()
         prodQueue.close()
+    }
+
+    @Test
+    fun `a new event during a debounced HTTP flush does not resend the first batch`() = runBlocking {
+        val release = CountDownLatch(1)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                release.await(5, TimeUnit.SECONDS)
+                return MockResponse().setResponseCode(202)
+            }
+        }
+        val queue = newQueue(debounceMs = 20L)
+        try {
+            assertTrue(queue.enqueue(sampleExposure(presentationId = "first")))
+            val first = requireNotNull(server.takeRequest(5, TimeUnit.SECONDS))
+            assertTrue(first.body.readUtf8().contains("first"))
+            assertTrue(queue.enqueue(sampleExposure(presentationId = "second")))
+            release.countDown()
+            synchronized(queue.jobLock) { queue.trackedJobs.toList() }.joinAll()
+            val second = requireNotNull(server.takeRequest(5, TimeUnit.SECONDS))
+            assertTrue(second.body.readUtf8().contains("second"))
+            assertEquals(2, server.requestCount)
+            assertEquals(0, queue.queuedCount())
+        } finally {
+            release.countDown()
+            queue.close()
+        }
     }
 
     @Test

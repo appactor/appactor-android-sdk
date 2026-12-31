@@ -194,24 +194,28 @@ internal class PresentationCoordinator(
                 return ScreenOperationResult.Failure(ScreenError.Skipped(identityMismatchReason(startEpoch)))
             }
 
+            suspend fun fallback(error: ScreenError): ScreenOperationResult<PreparedPresentation> {
+                val outcome = withContext(Dispatchers.IO) {
+                    tryOfflineFallbackIfEligible(
+                        presentationId = presentationId,
+                        placementKey = placementKey,
+                        preferredLocales = preferredLocales,
+                        startEpoch = startEpoch,
+                        appUserId = startAppUserId,
+                        onlineError = error,
+                    )
+                }
+                transferredToHandle = outcome is ScreenOperationResult.Success
+                return outcome
+            }
+
             val manifestSnapshot = when (manifestResult) {
                 is ScreenOperationResult.Success -> manifestResult.value
-                is ScreenOperationResult.Failure -> {
-                    val fallbackOutcome = withContext(Dispatchers.IO) {
-                        tryOfflineFallbackIfEligible(
-                            presentationId = presentationId,
-                            placementKey = placementKey,
-                            preferredLocales = preferredLocales,
-                            startEpoch = startEpoch,
-                            appUserId = startAppUserId,
-                            onlineError = manifestResult.error,
-                        )
-                    }
-                    if (fallbackOutcome is ScreenOperationResult.Success) {
-                        transferredToHandle = true
-                    }
-                    return fallbackOutcome
-                }
+                is ScreenOperationResult.Failure -> return fallback(manifestResult.error)
+            }
+            // An expired catalog cannot establish an online no-match for an absent placement.
+            if (manifestSnapshot.refreshError != null && manifestSnapshot.manifest.placements.none { it.key == placementKey }) {
+                return fallback(manifestSnapshot.refreshError)
             }
 
             val selection = when (
@@ -250,20 +254,7 @@ internal class PresentationCoordinator(
                 is ScreenOperationResult.Failure -> {
                     // Release reservation before considering Tier 2 fallback for transient pack unavailability.
                     reservedIdRef.getAndSet(null)?.let(frequencyStore::release)
-                    val fallbackOutcome = withContext(Dispatchers.IO) {
-                        tryOfflineFallbackIfEligible(
-                            presentationId = presentationId,
-                            placementKey = placementKey,
-                            preferredLocales = preferredLocales,
-                            startEpoch = startEpoch,
-                            appUserId = startAppUserId,
-                            onlineError = packResult.error,
-                        )
-                    }
-                    if (fallbackOutcome is ScreenOperationResult.Success) {
-                        transferredToHandle = true
-                    }
-                    return fallbackOutcome
+                    return fallback(packResult.error)
                 }
             }
 

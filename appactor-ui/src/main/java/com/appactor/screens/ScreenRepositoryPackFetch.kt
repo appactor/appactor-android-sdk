@@ -79,6 +79,7 @@ internal suspend fun ScreenRepository.loadScreenPackInternal(
         )
     }
 
+    manifestSnapshot.refreshError?.let { return ScreenOperationResult.Failure(it) }
     val packBaseUrl = manifestSnapshot.manifest.packBaseUrl
     if (packBaseUrl == null) {
         tryFallbackToPreviousPack(screenSlug, preferredLocales, startEpoch, manifestSnapshot)?.let { return it }
@@ -181,6 +182,7 @@ internal suspend fun ScreenRepository.loadPackForEntryInternal(
         )
     }
 
+    manifestSnapshot.refreshError?.let { return ScreenOperationResult.Failure(it) }
     val packBaseUrl = manifestSnapshot.manifest.packBaseUrl
         ?: return ScreenOperationResult.Failure(ScreenError.Failed("Manifest packBaseUrl missing"))
 
@@ -293,11 +295,9 @@ internal suspend fun ScreenRepository.getOrStartPackFetch(
                         return@async ScreenOperationResult.Failure(ScreenError.Skipped("epoch_changed"))
                     }
                     val protectedHashes = activeManifestProtectedHashes(preferredLocales, epoch)
-                    val stored = withContext(Dispatchers.IO) {
+                    // The downloader already verified the bytes. A full CAS only prevents reuse.
+                    withContext(Dispatchers.IO) {
                         casStore.put(artifact.jsonSha256, result.value, protectedHashes)
-                    }
-                    if (!stored) {
-                        return@async ScreenOperationResult.Failure(ScreenError.Failed("Pack CAS persistence failed"))
                     }
                 }
                 result

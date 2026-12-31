@@ -19,6 +19,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.runBlocking
+import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -116,6 +117,22 @@ class AppActorUiPublicSurfaceTest {
             "Expected auto-context preload to pass NotConfigured gate, got $result",
             result != ScreenOperationResult.Failure(ScreenError.NotConfigured),
         )
+    }
+
+    @Test
+    fun `configure warms the manifest without preload and reset cancels runtime work`() = runBlocking {
+        AppActor.configure(context, "pk_test_manifest_warmup")
+        val requested = CountDownLatch(1)
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            if (chain.request().url.encodedPath.endsWith("/screens/sandbox/manifest")) requested.countDown()
+            throw java.io.IOException("offline")
+        }.build()
+        AppActorUI.configureForTesting(context, okHttpClient = client)
+        AppActorUI.configure(environment = ScreenEnvironment.SANDBOX)
+        assertTrue(requested.await(5, TimeUnit.SECONDS))
+        val repo = requireNotNull(AppActorUI.repositoryForTesting(context))
+        AppActorUI.resetForTesting()
+        assertFalse(repo.backgroundScope.isActive)
     }
 
     @Test

@@ -36,7 +36,10 @@ internal sealed class ScreenError {
     internal data class Skipped(internal val reason: String) : ScreenError()
     internal data object AlreadyPresented : ScreenError()
     internal data object NoPresenter : ScreenError()
-    internal data class Failed(internal val reason: String) : ScreenError()
+    internal data class Failed(
+        internal val reason: String,
+        internal val isTransient: Boolean = false,
+    ) : ScreenError()
 }
 
 @Serializable
@@ -188,6 +191,8 @@ internal data class VerifiedManifestSnapshot(
     internal val expiresAt: Long,
     internal val keyId: String? = null,
     internal val changed: Boolean = true,
+    // Only set on a caller-local disk fallback. Never persisted or promoted.
+    internal val refreshError: ScreenError? = null,
 ) {
     internal companion object {
         internal const val MAX_CLOCK_BACKWARD_DRIFT_SECONDS: Long = 300L

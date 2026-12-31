@@ -81,13 +81,14 @@ internal class ScreenCasStore(
         return bytes
     }
 
+    /** Returns whether the pack was persisted. Protected entries are never evicted to make room. */
     fun put(
         jsonSha256: String,
         jsonBytes: ByteArray,
         protectedHashes: Set<String> = emptySet(),
     ): Boolean = lock.withLock {
         if (!ScreenCrypto.sha256HexRegex.matches(jsonSha256)) return false
-        if (jsonBytes.size > ScreenPackValidator.MAX_JSON_BYTES) return false
+        if (jsonBytes.size > ScreenPackValidator.MAX_JSON_BYTES || jsonBytes.size > maxBytes) return false
         if (ScreenCrypto.sha256Hex(jsonBytes) != jsonSha256) return false
 
         val index = readIndexUnlocked()

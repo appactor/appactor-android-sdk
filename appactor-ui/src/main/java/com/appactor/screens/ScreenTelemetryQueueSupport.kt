@@ -391,7 +391,7 @@ internal fun ScreenTelemetryQueue.scheduleDebouncedFlush() {
         if (debounceMs > 0L) {
             delay(debounceMs)
         }
-        flush()
+        launchTrackedJob(JobSlot.FLUSH) { flush() }
     }
 }
 
