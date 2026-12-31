@@ -4,6 +4,7 @@ package com.appactor.ui
 
 import android.app.Activity
 import android.content.Context
+import com.appactor.android.models.AppActorError
 import com.appactor.android.spi.AppActorScreensScreenContext
 import com.appactor.android.spi.InternalAppActorScreensApi
 import com.appactor.screens.NavigationStateMachine
@@ -53,15 +54,17 @@ internal fun ScreenPresentationSession.confirmPendingPurchaseImpl(activity: Acti
  * Cancels a pending price/terms confirmation dialog without launching Billing.
  */
 internal fun ScreenPresentationSession.dismissPendingPurchaseImpl() {
-    if (pendingPriceConfirmation == null && pendingCheckoutRequest == null) return
+    val pending = pendingCheckoutRequest
+    val packageKey = pending?.packageKey ?: pendingPriceConfirmation?.packageKey ?: return
+    val cancelled = ScreenPurchaseOutcome.Cancelled(packageKey, pending?.refreshedPackage?.productId)
     pendingPriceConfirmation = null
     pendingCheckoutRequest = null
     busyActionKey = null
     storeActionInFlight.set(false)
-    lastPurchaseOutcome = ScreenPurchaseOutcome.Cancelled
+    lastPurchaseOutcome = cancelled
     lastActionMessage = "Purchase cancelled after price change."
     if (!terminalFlag.get()) {
-        emitEvent(ScreenEvent.Purchase(ScreenPurchaseOutcome.Cancelled))
+        emitEvent(ScreenEvent.Purchase(cancelled))
     }
 }
 
@@ -108,7 +111,7 @@ internal suspend fun ScreenPresentationSession.handlePurchaseTap(
 
     if (gateway == null) {
         if (pkgKey == null) {
-            val failure = ScreenPurchaseOutcome.Failed("No package selected.")
+            val failure = ScreenPurchaseOutcome.Failed(null, null, "No package selected.")
             lastPurchaseOutcome = failure
             if (!terminalFlag.get()) emitEvent(ScreenEvent.Purchase(failure))
             return ScreenActionDeliveryResult(callId, ScreenActionDeliveryStatus.FAILED, message = failure.message)
@@ -118,7 +121,9 @@ internal suspend fun ScreenPresentationSession.handlePurchaseTap(
             router.dispatch(action, pkgKey)
             return ScreenActionDeliveryResult(callId, ScreenActionDeliveryStatus.COMPLETED, value = pkgKey)
         }
-        val failure = ScreenPurchaseOutcome.Failed("Store checkout is unavailable.")
+        val failure = ScreenPurchaseOutcome.Failed(
+            pkgKey, resolvedOfferingPackages[normalizedOffering to pkgKey]?.productId, "Store checkout is unavailable.",
+        )
         lastPurchaseOutcome = failure
         if (!terminalFlag.get()) emitEvent(ScreenEvent.Purchase(failure))
         return ScreenActionDeliveryResult(callId, ScreenActionDeliveryStatus.UNAVAILABLE)
@@ -167,7 +172,7 @@ internal suspend fun ScreenPresentationSession.handlePurchaseTap(
     if (pkgKey == null) {
         busyActionKey = null
         storeActionInFlight.set(false)
-        val failure = ScreenPurchaseOutcome.Failed("No package selected.")
+        val failure = ScreenPurchaseOutcome.Failed(null, null, "No package selected.")
         lastPurchaseOutcome = failure
         if (!terminalFlag.get()) emitEvent(ScreenEvent.Purchase(failure))
         return ScreenActionDeliveryResult(callId, ScreenActionDeliveryStatus.FAILED, message = failure.message)
@@ -183,6 +188,7 @@ internal suspend fun ScreenPresentationSession.handlePurchaseTap(
     // Strictly read the immutable render-time snapshot — never fall back to unrendered package data.
     val displayedTerms = displayedTermsByKey[normalizedOffering to pkgKey]
 
+    val productId = resolvedOfferingPackages[expectedSelection]?.productId ?: displayedTerms?.storeProductId
     val refreshedMap = try {
         gateway.fetchOfferings(
             forceRefresh = true,
@@ -194,7 +200,12 @@ internal suspend fun ScreenPresentationSession.handlePurchaseTap(
         busyActionKey = null
         throw e
     } catch (t: Throwable) {
-        val failure = ScreenPurchaseOutcome.Failed(t.message ?: "Unable to refresh store pricing.")
+        val failure = ScreenPurchaseOutcome.Failed(
+            packageKey = pkgKey,
+            productId = productId,
+            message = t.message ?: "Unable to refresh store pricing.",
+            code = (t as? AppActorError)?.toWireCode(),
+        )
         lastPurchaseOutcome = failure
         lastActionMessage = failure.message
         busyActionKey = null
@@ -218,7 +229,9 @@ internal suspend fun ScreenPresentationSession.handlePurchaseTap(
 
     val refreshedPkg = refreshedMap[pkgKey]
     if (refreshedPkg == null) {
-        val failure = ScreenPurchaseOutcome.Failed("Package '$pkgKey' is no longer available from the store.")
+        val failure = ScreenPurchaseOutcome.Failed(
+            pkgKey, productId, "Package '$pkgKey' is no longer available from the store.",
+        )
         lastPurchaseOutcome = failure
         lastActionMessage = failure.message
         busyActionKey = null
@@ -260,18 +273,18 @@ internal suspend fun ScreenPresentationSession.handlePurchaseTap(
         status = when (outcome) {
             is ScreenPurchaseOutcome.Success -> ScreenActionDeliveryStatus.COMPLETED
             is ScreenPurchaseOutcome.Queued -> ScreenActionDeliveryStatus.QUEUED
-            ScreenPurchaseOutcome.Pending -> ScreenActionDeliveryStatus.PENDING
-            ScreenPurchaseOutcome.Cancelled -> ScreenActionDeliveryStatus.CANCELLED
+            is ScreenPurchaseOutcome.Pending -> ScreenActionDeliveryStatus.PENDING
+            is ScreenPurchaseOutcome.Cancelled -> ScreenActionDeliveryStatus.CANCELLED
             is ScreenPurchaseOutcome.Failed -> ScreenActionDeliveryStatus.FAILED
         },
         value = when (outcome) {
             is ScreenPurchaseOutcome.Success -> "success"
             is ScreenPurchaseOutcome.Queued -> "queued"
-            ScreenPurchaseOutcome.Pending -> "pending"
-            ScreenPurchaseOutcome.Cancelled -> "cancelled"
+            is ScreenPurchaseOutcome.Pending -> "pending"
+            is ScreenPurchaseOutcome.Cancelled -> "cancelled"
             is ScreenPurchaseOutcome.Failed -> "failed"
         },
-        message = (outcome as? ScreenPurchaseOutcome.Failed)?.message,
+        message = outcome.message,
     )
 }
 
@@ -279,8 +292,8 @@ internal fun shouldAutoDismiss(outcome: ScreenPurchaseOutcome): Boolean = when (
     is ScreenPurchaseOutcome.Success,
     is ScreenPurchaseOutcome.Queued,
     -> true
-    ScreenPurchaseOutcome.Pending,
-    ScreenPurchaseOutcome.Cancelled,
+    is ScreenPurchaseOutcome.Pending,
+    is ScreenPurchaseOutcome.Cancelled,
     is ScreenPurchaseOutcome.Failed,
     -> false
 }
@@ -298,7 +311,7 @@ internal suspend fun ScreenPresentationSession.executePurchaseNow(
     val gateway = checkoutGateway ?: run {
         busyActionKey = null
         storeActionInFlight.set(false)
-        return ScreenPurchaseOutcome.Failed("Store checkout is unavailable.")
+        return resolved.purchaseFailure("Store checkout is unavailable.")
     }
     busyActionKey = "purchase:$pkgKey"
     var released = false
@@ -317,7 +330,7 @@ internal suspend fun ScreenPresentationSession.executePurchaseNow(
         val resolvedActivity = attachedHost?.takeUnless { it.isFinishing || it.isDestroyed }
             ?: activity?.takeUnless { it.isFinishing || it.isDestroyed }
         if (resolvedActivity == null && (attachedHost != null || activity != null)) {
-            val failed = ScreenPurchaseOutcome.Failed("An active Activity is required to launch Google Play Billing.")
+            val failed = resolved.purchaseFailure("An active Activity is required to launch Google Play Billing.")
             if (!terminalFlag.get()) {
                 lastPurchaseOutcome = failed
                 lastActionMessage = failed.message
@@ -340,8 +353,8 @@ internal suspend fun ScreenPresentationSession.executePurchaseNow(
             lastActionMessage = when (outcome) {
                 is ScreenPurchaseOutcome.Success -> "Purchase succeeded ($pkgKey)"
                 is ScreenPurchaseOutcome.Queued -> "Purchase queued ($pkgKey)"
-                ScreenPurchaseOutcome.Pending -> "Purchase pending approval ($pkgKey)"
-                ScreenPurchaseOutcome.Cancelled -> "Purchase cancelled"
+                is ScreenPurchaseOutcome.Pending -> "Purchase pending approval ($pkgKey)"
+                is ScreenPurchaseOutcome.Cancelled -> "Purchase cancelled"
                 is ScreenPurchaseOutcome.Failed -> "Purchase failed: ${outcome.message}"
             }
         }
@@ -356,7 +369,7 @@ internal suspend fun ScreenPresentationSession.executePurchaseNow(
     } catch (e: CancellationException) {
         throw e
     } catch (t: Throwable) {
-        val failed = ScreenPurchaseOutcome.Failed(t.message ?: "Purchase failed.")
+        val failed = resolved.purchaseFailure(t.message ?: "Purchase failed.", t)
         if (!terminalFlag.get()) {
             lastPurchaseOutcome = failed
             lastActionMessage = failed.message
@@ -421,7 +434,7 @@ internal suspend fun ScreenPresentationSession.handleRestoreTap(callId: String):
     } catch (e: CancellationException) {
         throw e
     } catch (t: Throwable) {
-        val failed = ScreenRestoreOutcome.Failed(t.message ?: "Restore failed.")
+        val failed = t.toRestoreFailure()
         if (!terminalFlag.get()) {
             lastRestoreOutcome = failed
             lastActionMessage = failed.message

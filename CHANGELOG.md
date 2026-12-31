@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.14
+
+- Play purchases now report a null transaction ID when the order ID is missing or blank. The purchase token remains the original transaction ID.
+- Screen purchase events carry package and product identifiers across all outcomes. Queued purchases preserve available entitlements, and restore failures include the SDK error code when available.
+
 ## 0.1.13
 
 - Stabilized embedded screen lifecycle handling, user attribute condition evaluation, and retry handling for mixed-offering flows.

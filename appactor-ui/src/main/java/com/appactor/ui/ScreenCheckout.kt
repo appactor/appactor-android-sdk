@@ -132,7 +132,15 @@ internal data class ResolvedCheckoutPackage(
     val terms: ScreenPackageTerms,
     val appActorPackage: AppActorPackage? = null,
     val expectedPricingPhases: List<AppActorPricingPhase> = emptyList(),
-)
+) {
+    val productId: String? get() = appActorPackage?.productId ?: terms.storeProductId
+
+    fun purchaseFailure(message: String, cause: Throwable? = null): ScreenPurchaseOutcome.Failed =
+        ScreenPurchaseOutcome.Failed(lookupKey, productId, message, (cause as? AppActorError)?.toWireCode())
+}
+
+internal fun Throwable.toRestoreFailure(): ScreenRestoreOutcome.Failed =
+    ScreenRestoreOutcome.Failed(message ?: "Restore failed.", (this as? AppActorError)?.toWireCode())
 
 @OptIn(InternalAppActorScreensApi::class)
 internal interface ScreenCheckoutGateway {
@@ -193,9 +201,9 @@ internal object LiveAppActorCheckoutGateway : ScreenCheckoutGateway {
     ): ScreenPurchaseOutcome {
         val targetActivity = activity
             ?.takeUnless { it.isFinishing || it.isDestroyed }
-            ?: return ScreenPurchaseOutcome.Failed("An active Activity is required to launch Google Play Billing.")
+            ?: return resolved.purchaseFailure("An active Activity is required to launch Google Play Billing.")
         val basePackage = resolved.appActorPackage
-            ?: return ScreenPurchaseOutcome.Failed("Package '${resolved.lookupKey}' is unavailable from the store.")
+            ?: return resolved.purchaseFailure("Package '${resolved.lookupKey}' is unavailable from the store.")
         val pkgToBuy = if (expectedPricingPhases.isNotEmpty()) {
             basePackage.copy(pricingPhases = expectedPricingPhases)
         } else {
@@ -215,18 +223,11 @@ internal object LiveAppActorCheckoutGateway : ScreenCheckoutGateway {
                     appActorPackage = pkgToBuy,
                 )
             }
-            mapPurchaseResult(result, pkgToBuy.productId)
+            mapPurchaseResult(result, resolved.lookupKey, pkgToBuy.productId)
         } catch (e: CancellationException) {
             throw e
-        } catch (e: AppActorError) {
-            ScreenPurchaseOutcome.Failed(
-                message = e.message ?: "Purchase failed.",
-                code = e.toWireCode(),
-            )
         } catch (t: Throwable) {
-            ScreenPurchaseOutcome.Failed(
-                message = t.message ?: "Purchase failed.",
-            )
+            resolved.purchaseFailure(t.message ?: "Purchase failed.", t)
         }
     }
 
@@ -236,7 +237,7 @@ internal object LiveAppActorCheckoutGateway : ScreenCheckoutGateway {
     } catch (e: CancellationException) {
         throw e
     } catch (t: Throwable) {
-        ScreenRestoreOutcome.Failed(message = t.message ?: "Restore failed.")
+        t.toRestoreFailure()
     }
 
     fun mapCachedOfferings(
@@ -254,17 +255,23 @@ internal object LiveAppActorCheckoutGateway : ScreenCheckoutGateway {
 
     internal fun mapPurchaseResult(
         result: AppActorPurchaseResult,
+        packageKey: String,
         fallbackProductId: String?,
     ): ScreenPurchaseOutcome = when (result) {
         is AppActorPurchaseResult.Success -> ScreenPurchaseOutcome.Success(
-            activeEntitlementKeys = result.customerInfo.activeEntitlementKeys,
+            packageKey = packageKey,
             productId = result.purchaseInfo?.productId ?: fallbackProductId,
+            transactionId = result.purchaseInfo?.transactionId,
+            activeEntitlementKeys = result.customerInfo.activeEntitlementKeys,
         )
         is AppActorPurchaseResult.Queued -> ScreenPurchaseOutcome.Queued(
+            packageKey = packageKey,
             productId = result.purchaseInfo?.productId ?: fallbackProductId,
+            transactionId = result.purchaseInfo?.transactionId,
+            activeEntitlementKeys = result.customerInfo?.activeEntitlementKeys,
         )
-        AppActorPurchaseResult.Pending -> ScreenPurchaseOutcome.Pending
-        AppActorPurchaseResult.Cancelled -> ScreenPurchaseOutcome.Cancelled
+        AppActorPurchaseResult.Pending -> ScreenPurchaseOutcome.Pending(packageKey, fallbackProductId)
+        AppActorPurchaseResult.Cancelled -> ScreenPurchaseOutcome.Cancelled(packageKey, fallbackProductId)
     }
 
     internal fun mapOfferingPackages(
