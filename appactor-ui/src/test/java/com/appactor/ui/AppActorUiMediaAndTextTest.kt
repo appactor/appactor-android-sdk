@@ -6,10 +6,12 @@ import android.provider.Settings
 import android.view.View
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.offset
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
 import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.node.RootForTest
@@ -22,6 +24,7 @@ import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.sp
 import androidx.core.graphics.PathParser
+import androidx.core.view.allViews
 import androidx.test.core.app.ApplicationProvider
 import com.appactor.screens.FlowStateStore
 import com.appactor.screens.ResolvedFlowDecoder
@@ -460,6 +463,48 @@ class AppActorUiMediaAndTextTest {
     }
 
     @Test
+    fun `inactive and offscreen videos release their texture player`() {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        val activity = controller.get()
+        val source = "https://example.com/clip.mp4"
+        val cache = activity.cacheDir.resolve(ScreenVideoCache.CACHE_DIR_NAME).apply { mkdirs() }
+        val file = cache.resolve(ScreenVideoCache.fileNameFor(source))
+        file.writeBytes(byteArrayOf(1))
+        val active = androidx.compose.runtime.mutableStateOf(true)
+        val visible = androidx.compose.runtime.mutableStateOf(true)
+        val node = ScreenNode(type = "Video", properties = Json.parseToJsonElement(
+            """{"source":"$source","width":100,"height":100}""",
+        ).jsonObject)
+        val decor = activity.window.decorView
+        fun playerCount(): Int {
+            Snapshot.sendApplyNotifications()
+            Shadows.shadowOf(Looper.getMainLooper()).idleFor(64, TimeUnit.MILLISECONDS)
+            return decor.allViews.count { it is android.view.TextureView }
+        }
+        try {
+            activity.setContent {
+                CompositionLocalProvider(LocalContentActive provides active.value) {
+                    AppActorUI.AppActorNodePreview(
+                        node, modifier = Modifier.offset(x = if (visible.value) 0.dp else 5000.dp), reduceMotion = false,
+                    )
+                }
+            }
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+            while (playerCount() == 0 && System.nanoTime() < deadline) Thread.sleep(5)
+            assertEquals(1, playerCount())
+            active.value = false
+            assertEquals(0, playerCount())
+            active.value = true
+            assertEquals(1, playerCount())
+            visible.value = false
+            assertEquals(0, playerCount())
+        } finally {
+            controller.pause().stop().destroy()
+            file.delete()
+        }
+    }
+
+    @Test
     fun `reduce motion suppresses video player creation so only poster renders`() {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
         Settings.Global.putFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 0f)
@@ -811,7 +856,7 @@ class AppActorUiMediaAndTextTest {
     }
 
     @Test
-    fun `Column crossAxisAlignment stretch propagates full width to Image height 180 cover`() {
+    fun `stretch preserves image bounds and announces image and video poster labels once`() {
         val appContext = ApplicationProvider.getApplicationContext<android.content.Context>()
         AppActorUI.configureForTesting(context = appContext, allowInsecureLocalhost = true)
         val loader = ScreenImageLoader.shared(appContext, allowInsecureLocalhost = true)
@@ -838,6 +883,12 @@ class AppActorUiMediaAndTextTest {
                     type = "Image",
                     properties = Json.parseToJsonElement(
                         """{ "source": "$imageUrl", "height": 180, "contentMode": "cover", "accessibilityLabel": "Hero" }""",
+                    ).jsonObject,
+                ),
+                ScreenNode(
+                    type = "Video",
+                    properties = Json.parseToJsonElement(
+                        """{ "poster": "$imageUrl", "height": 120, "accessibilityLabel": "Poster" }""",
                     ).jsonObject,
                 ),
             ),
@@ -869,10 +920,13 @@ class AppActorUiMediaAndTextTest {
             val heroNodes = collectSemanticsNodes(root.semanticsOwner.unmergedRootSemanticsNode).filter {
                 it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Hero") == true
             }
-            assertTrue("Expected outer Box and inner Image semantics nodes, got ${heroNodes.size}", heroNodes.size >= 2)
-            val innerImage = heroNodes.last()
-            assertEquals(360f, innerImage.boundsInRoot.width, 0.5f)
-            assertEquals(180f, innerImage.boundsInRoot.height, 0.5f)
+            val hero = heroNodes.single()
+            assertEquals(360f, hero.boundsInRoot.width, 0.5f)
+            assertEquals(180f, hero.boundsInRoot.height, 0.5f)
+            val posters = collectSemanticsNodes(root.semanticsOwner.unmergedRootSemanticsNode).filter {
+                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Poster") == true
+            }
+            assertEquals(1, posters.size)
         } finally {
             Snapshot.sendApplyNotifications()
             Shadows.shadowOf(Looper.getMainLooper()).idleFor(32, java.util.concurrent.TimeUnit.MILLISECONDS)

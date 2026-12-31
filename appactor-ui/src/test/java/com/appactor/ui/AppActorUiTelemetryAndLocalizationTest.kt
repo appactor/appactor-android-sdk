@@ -81,6 +81,26 @@ class AppActorUiTelemetryAndLocalizationTest {
     }
 
     @Test
+    fun `TalkBack states follow the flow language including legacy aliases and script overrides`() {
+        assertEquals("Yükleniyor", ScreenLocalizedStrings.tableFor("tr-TR").loading)
+        assertEquals("zh-Hans", ScreenLocalizedStrings.normalizeLanguage("zh-Hans-TW"))
+        assertEquals("zh-Hant", ScreenLocalizedStrings.normalizeLanguage("zh-Hant-CN"))
+        assertEquals("no", ScreenLocalizedStrings.normalizeLanguage("nb-NO"))
+        assertEquals("id", ScreenLocalizedStrings.normalizeLanguage("in-ID"))
+        assertEquals("he", ScreenLocalizedStrings.normalizeLanguage("iw-IL"))
+        val en = ScreenLocalizedStrings.tableFor("en")
+        for (tag in listOf("he", "ur", "uk", "id", "vi", "th", "cs", "ro", "el", "da", "fi", "no", "hu", "ms")) {
+            val table = ScreenLocalizedStrings.tableFor(tag)
+            assertNotEquals(tag, en.loading, table.loading)
+            assertNotEquals(tag, en.completeRequiredInputs, table.completeRequiredInputs)
+            assertNotEquals(tag, en.waitForTransaction, table.waitForTransaction)
+            assertNotEquals(tag, en.expanded, table.expanded)
+            assertNotEquals(tag, en.collapsed, table.collapsed)
+            assertNotEquals(tag, en.fieldRequired, table.fieldRequired)
+        }
+    }
+
+    @Test
     fun `validation and checkout strings localize across bcp47 tags and fall back to english`() {
         assertEquals("tr", ScreenLocalizedStrings.normalizeLanguage("tr-TR"))
         assertEquals("de", ScreenLocalizedStrings.normalizeLanguage("de-DE"))

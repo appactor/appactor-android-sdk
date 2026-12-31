@@ -194,6 +194,7 @@ internal fun RenderGrid(
     val outerModifier = extra
         .applyParentPlacement(node, context)
         .applyNodeFrame(node, skipOffset = LocalSequenceFrameState.current.controlsTranslation(node))
+        .containerAccessibilityLabel(node)
     val policy = gridMeasurePolicy(
         columns = columns,
         rowSpacingDp = rowSpacing,
@@ -415,6 +416,7 @@ internal fun RenderWrap(
     val outerModifier = extra
         .applyParentPlacement(node, context)
         .applyNodeFrame(node, skipOffset = LocalSequenceFrameState.current.controlsTranslation(node))
+        .containerAccessibilityLabel(node)
     val policy = wrapMeasurePolicy(
         spacingDp = spacing,
         runSpacingDp = runSpacing,

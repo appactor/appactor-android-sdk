@@ -877,7 +877,13 @@ public object AppActorUI {
             session.cancelIfUnexposed()
             return ScreenOperationResult.Failure(ScreenError.NoPresenter)
         }
-        val intent = Intent(activity, AppActorScreenActivity::class.java)
+        val navigation = session.navigationState
+        val host = if (navigation.stack.isEmpty() && navigation.sheet != null) {
+            AppActorSheetActivity::class.java
+        } else {
+            AppActorScreenActivity::class.java
+        }
+        val intent = Intent(activity, host)
             .putExtra(EXTRA_PRESENTATION_ID, session.presentationId)
         return try {
             activity.startActivity(intent)
