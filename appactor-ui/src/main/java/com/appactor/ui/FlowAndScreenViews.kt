@@ -120,7 +120,11 @@ internal fun FlowView(
 
     val isBoundsVisible = !requireVisibleBounds || hasVisibleBounds
 
-    CompositionLocalProvider(LocalLayoutDirection provides layoutDirection) {
+    val reduceMotion = rememberEffectiveReduceMotion(override = null)
+    CompositionLocalProvider(
+        LocalLayoutDirection provides layoutDirection,
+        LocalReduceMotion provides reduceMotion,
+    ) {
         Box(modifier = modifier.fillMaxSize()) {
             if (baseScreen != null) {
                 key(baseScreen.id) {

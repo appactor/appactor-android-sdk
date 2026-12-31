@@ -379,7 +379,7 @@ internal fun RenderCarousel(
 
                 HorizontalPager(
                     state = pagerState,
-                    beyondViewportPageCount = (pageCount - 1).coerceIn(0, 11),
+                    beyondViewportPageCount = 1,
                     verticalAlignment = Alignment.Top,
                     userScrollEnabled = swipeEnabled && nodeInteractive,
                     modifier = if (fillsHeight) Modifier.fillMaxSize() else Modifier.fillMaxWidth(),

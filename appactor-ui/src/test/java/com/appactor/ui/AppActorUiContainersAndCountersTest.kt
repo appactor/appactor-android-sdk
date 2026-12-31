@@ -44,6 +44,52 @@ import java.util.concurrent.atomic.AtomicLong
 class AppActorUiContainersAndCountersTest {
 
     @Test
+    fun `looping carousel composes only the current page and its two neighbors`() {
+        val carousel = ScreenNode(
+            type = "Carousel",
+            properties = mapOf("loop" to JsonPrimitive(true)),
+            children = List(12) { index ->
+                ScreenNode(
+                    type = "Page",
+                    child = ScreenNode(type = "Button", properties = mapOf("testTag" to JsonPrimitive("slide-$index"))),
+                )
+            },
+        )
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        try {
+            controller.get().setContent { AppActorUI.AppActorNodePreview(carousel) }
+            measureAndLayout(controller)
+            val root = findRootForTest(controller.get().window.decorView)!!
+            val tags = collectSemanticsNodes(root.semanticsOwner.unmergedRootSemanticsNode)
+                .mapNotNull { it.config.getOrNull(SemanticsProperties.TestTag) }
+            assertEquals(listOf("slide-0", "slide-1", "slide-11"), tags.sorted())
+        } finally {
+            controller.pause().stop().destroy()
+            Shadows.shadowOf(Looper.getMainLooper()).idleFor(32, TimeUnit.MILLISECONDS)
+        }
+    }
+
+    @Test
+    fun `scroll grid and wrap expose their accessibility labels once`() {
+        val types = listOf("HScroll", "Grid", "Wrap")
+        val column = ScreenNode(type = "Column", children = types.map {
+            ScreenNode(type = it, properties = mapOf("accessibilityLabel" to JsonPrimitive("$it label")))
+        })
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        try {
+            controller.get().setContent { AppActorUI.AppActorNodePreview(column) }
+            measureAndLayout(controller)
+            val root = findRootForTest(controller.get().window.decorView)!!
+            val labels = collectSemanticsNodes(root.semanticsOwner.unmergedRootSemanticsNode)
+                .flatMap { it.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty() }
+            assertEquals(types.map { "$it label" }, labels)
+        } finally {
+            controller.pause().stop().destroy()
+            Shadows.shadowOf(Looper.getMainLooper()).idleFor(32, TimeUnit.MILLISECONDS)
+        }
+    }
+
+    @Test
     fun `carousel tracks stable identity handles boundaries and loop and restores page on back`() {
         val flow = ResolvedFlowDecoder.decode(
             """
@@ -215,7 +261,7 @@ class AppActorUiContainersAndCountersTest {
               "compilerDigest": "b4-accordion",
               "minSdkVersion": "0.0.1",
               "id": "acc_flow",
-              "language": "en",
+              "language": "tr",
               "direction": "ltr",
               "entry": "faq",
               "screens": [
@@ -253,7 +299,7 @@ class AppActorUiContainersAndCountersTest {
         assertTrue(collapsedNodes.none { it.config.getOrNull(SemanticsProperties.TestTag) == "secret_answer" })
 
         val headerNode = collapsedNodes.first { it.config.getOrNull(SemanticsProperties.Role) == Role.Button }
-        assertEquals("Collapsed", headerNode.config.getOrNull(SemanticsProperties.StateDescription))
+        assertEquals("Daraltıldı", headerNode.config.getOrNull(SemanticsProperties.StateDescription))
 
         headerNode.config[SemanticsActions.OnClick].action?.invoke()
         measureAndLayout(controller)
@@ -261,7 +307,7 @@ class AppActorUiContainersAndCountersTest {
 
         val expandedNodes = collectSemanticsNodes(root.semanticsOwner.unmergedRootSemanticsNode)
         val expandedHeader = expandedNodes.first { it.config.getOrNull(SemanticsProperties.Role) == Role.Button }
-        assertEquals("Expanded", expandedHeader.config.getOrNull(SemanticsProperties.StateDescription))
+        assertEquals("Genişletildi", expandedHeader.config.getOrNull(SemanticsProperties.StateDescription))
         assertTrue(expandedNodes.any { it.config.getOrNull(SemanticsProperties.TestTag) == "secret_answer" })
 
         // Recreate Activity with the same session (simulating rotation): expanded state survives.
@@ -725,7 +771,8 @@ class AppActorUiContainersAndCountersTest {
         )
         sheetTestSession.setLifecycleState(visible = true, backgrounded = false, covered = false)
         val countdownNode = flow.screenById("offer")!!.body!!.child!!
-        var contentActiveState = androidx.compose.runtime.mutableStateOf(false)
+        val contentActiveState = androidx.compose.runtime.mutableStateOf(false)
+        val screenActiveState = androidx.compose.runtime.mutableStateOf(false)
         val cSheet = Robolectric.buildActivity(ComponentActivity::class.java).setup()
         cSheet.get().setContent {
             androidx.compose.runtime.CompositionLocalProvider(LocalContentActive provides contentActiveState.value) {
@@ -737,6 +784,7 @@ class AppActorUiContainersAndCountersTest {
                         isDark = false,
                         stateStore = sheetTestSession.stateStore,
                         session = sheetTestSession,
+                        isScreenActive = screenActiveState.value,
                         actionRouter = sheetTestSession.actionRouter,
                     ),
                     extra = Modifier,
@@ -747,7 +795,14 @@ class AppActorUiContainersAndCountersTest {
         fakeElapsed.addAndGet(6_000L)
         measureAndLayout(cSheet)
         assertEquals(0, coveredBySheetCalls.get())
+        screenActiveState.value = true
+        measureAndLayout(cSheet)
+        assertEquals(0, coveredBySheetCalls.get())
+        screenActiveState.value = false
         contentActiveState.value = true
+        measureAndLayout(cSheet)
+        assertEquals(0, coveredBySheetCalls.get())
+        screenActiveState.value = true
         measureAndLayout(cSheet)
         assertEquals(1, coveredBySheetCalls.get())
 

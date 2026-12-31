@@ -2222,6 +2222,47 @@ class AppActorUiActionsAndCheckoutTest {
     """.trimIndent()
 
     @Test
+    fun `price equivalents use currency precision even when locale defaults differ`() {
+        fun monthly(code: String, language: String, price: Double = 12.345) = AppActorPackage(
+            id = code, productId = code, store = AppActorStore.PlayStore,
+            packageType = AppActorPackageType.Monthly, price = price, currencyCode = code,
+        ).toScreenPackageSummary(code, language = language).pricePerMonthString!!.filter { it.isDigit() || it == '.' }
+
+        assertEquals("12", monthly("JPY", "en-US"))
+        assertEquals("12.345", monthly("KWD", "en-US"))
+        assertEquals("12.00", monthly("USD", "ja-JP", 12.0))
+    }
+
+    @Test
+    fun `prepaid plans neither set the discount baseline nor receive recurring equivalents`() {
+        fun plan(key: String, amount: Long, mode: AppActorRecurrenceMode) = AppActorPackage(
+            id = key, productId = key, lookupKey = key, store = AppActorStore.PlayStore,
+            packageType = AppActorPackageType.Monthly,
+            pricingPhases = listOf(
+                AppActorPricingPhase(
+                    billingPeriod = "P1M", priceAmountMicros = amount * 1_000_000L,
+                    currencyCode = "USD", recurrenceMode = mode, formattedPrice = "$amount USD",
+                ),
+            ),
+        )
+        val offering = AppActorOffering(
+            id = "plans",
+            packages = listOf(
+                plan("high", 100, AppActorRecurrenceMode.NonRecurring),
+                plan("monthly", 10, AppActorRecurrenceMode.InfiniteRecurring),
+                plan("low", 1, AppActorRecurrenceMode.NonRecurring),
+            ),
+        )
+        val mapped = LiveAppActorCheckoutGateway.mapOfferingPackages(offering, null)
+        assertNull(mapped.getValue("monthly").summary.savingsPercent)
+        val prepaid = mapped.getValue("low").summary
+        assertEquals("1 USD", prepaid.priceString)
+        assertNull(prepaid.pricePerMonthString)
+        assertNull(prepaid.savingsPercent)
+        assertNull(prepaid.comparePriceString)
+    }
+
+    @Test
     fun `live offering mapping populates normalized recurring prices savings and renders offer line`() {
         val monthly = AppActorPackage(
             id = "pkg_monthly",

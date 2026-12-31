@@ -248,6 +248,7 @@ internal fun RenderButton(
                 invisibleToUser()
             }
     } else {
+        val strings = ScreenLocalizedStrings.tableFor(context.language)
         Modifier.semantics(mergeDescendants = true) {
             if (a11yLabel != null) contentDescription = a11yLabel
             role = buttonRole
@@ -256,9 +257,9 @@ internal fun RenderButton(
             }
             when {
                 !enabled -> disabled()
-                isThisButtonBusy -> stateDescription = "Loading"
-                pendingGateIssues.isNotEmpty() -> stateDescription = "Complete required inputs to continue"
-                isStoreBlocked -> stateDescription = "Please wait for the current transaction to finish"
+                isThisButtonBusy -> stateDescription = strings.loading
+                pendingGateIssues.isNotEmpty() -> stateDescription = strings.completeRequiredInputs
+                isStoreBlocked -> stateDescription = strings.waitForTransaction
             }
         }
     }

@@ -85,82 +85,42 @@ internal object ScreenLocaleResolver {
         preferredLocales: List<String>,
         availableLanguages: Set<String>? = null,
     ): ResolvedScreenLocale {
+        val available = availableLanguages ?: supportedLanguages
         for (rawLocale in preferredLocales) {
-            val candidate = mapToSupportedLanguage(rawLocale) ?: continue
-            if (availableLanguages == null || candidate in availableLanguages) {
-                return ResolvedScreenLocale(
-                    language = candidate,
-                    direction = directionsByCode.getValue(candidate),
-                )
-            }
+            val candidate = canonicalCandidates(rawLocale).firstOrNull { it in available } ?: continue
+            return ResolvedScreenLocale(candidate, directionsByCode[candidate] ?: ScreenTextDirection.LTR)
         }
-        return ResolvedScreenLocale(
-            language = DEFAULT_LANGUAGE,
-            direction = ScreenTextDirection.LTR,
-        )
+        return ResolvedScreenLocale(DEFAULT_LANGUAGE, ScreenTextDirection.LTR)
     }
 
-    private fun mapToSupportedLanguage(rawLocale: String): String? {
-        val cleaned = rawLocale.trim().replace('_', '-')
-        if (cleaned.isEmpty()) return null
-
-        // Exact match first (preserves closed-table canonical codes like pt-PT, zh-Hans).
-        if (cleaned in directionsByCode) return cleaned
-
-        val normalized = normalizeBcp47Case(cleaned)
-        if (normalized in directionsByCode) return normalized
-
-        val parts = normalized.split('-')
-        val primary = parts[0]
-        val second = parts.getOrNull(1)
-        val region = parts.firstOrNull { it.length == 2 && it.all(Char::isUpperCase) }
-
-        // Canonical language tag mappings.
-        when (normalized) {
-            "nb-NO", "nb", "nn-NO", "nn" -> return "no"
-            "zh-CN", "zh-SG" -> return "zh-Hans"
-            "zh-TW", "zh-HK", "zh-MO" -> return "zh-Hant"
-            "zh" -> return "zh-Hans"
-            "en" -> return "en-US"
-            "es" -> return "es-ES"
-            "fr" -> return "fr-FR"
-            "pt" -> return "pt-BR"
-        }
-
-        if (primary == "nb" || primary == "nn" || primary == "no") return "no"
-        if (primary == "iw") return "he"
-        if (primary == "in") return "id"
-        if (primary == "zh") {
-            if (second == "Hans" || region == "CN" || region == "SG") return "zh-Hans"
-            if (second == "Hant" || region == "TW" || region == "HK" || region == "MO") return "zh-Hant"
-            return "zh-Hans"
-        }
-
-        // Regional fallbacks for multi-region languages.
-        when (primary) {
-            "en" -> return region?.let { "en-$it" }?.takeIf { it in directionsByCode } ?: "en-US"
-            "es" -> return region?.let { "es-$it" }?.takeIf { it in directionsByCode } ?: "es-ES"
-            "fr" -> return region?.let { "fr-$it" }?.takeIf { it in directionsByCode } ?: "fr-FR"
-            "pt" -> return region?.let { "pt-$it" }?.takeIf { it in directionsByCode } ?: "pt-BR"
-        }
-
-        // Bare language fallback only for languages stored without region (e.g. de-AT -> de, tr-TR -> tr).
-        if (primary in directionsByCode) return primary
-
-        return null
-    }
-
-    private fun normalizeBcp47Case(tag: String): String =
-        tag.split('-')
-            .filter(String::isNotEmpty)
-            .mapIndexed { index, subtag ->
-                when {
-                    index == 0 -> subtag.lowercase(Locale.ROOT)
-                    subtag.length == 4 && subtag.all(Char::isLetter) ->
-                        subtag.lowercase(Locale.ROOT).replaceFirstChar { it.titlecase(Locale.ROOT) }
-                    subtag.length == 2 && subtag.all(Char::isLetter) -> subtag.uppercase(Locale.ROOT)
-                    else -> subtag.lowercase(Locale.ROOT)
-                }
+    private fun canonicalCandidates(rawLocale: String): List<String> {
+        val parts = rawLocale.trim().lowercase(Locale.ROOT).split('-', '_').filter(String::isNotEmpty)
+        val primary = parts.firstOrNull() ?: return emptyList()
+        val subtags = parts.drop(1)
+        val region = subtags.firstOrNull { it.length == 2 || (it.length == 3 && it.all(Char::isDigit)) }
+        val fallback = when (primary) {
+            "zh" -> return when (subtags.firstOrNull { it.length == 4 }) {
+                "hans" -> listOf("zh-Hans")
+                "hant" -> listOf("zh-Hant")
+                else -> if (region in listOf("tw", "hk", "mo")) listOf("zh-Hant") else listOf("zh-Hans")
             }
-            .joinToString("-")
+            "nb", "nn", "no" -> return listOf("no")
+            "iw" -> return listOf("he")
+            "in" -> return listOf("id")
+            "en" -> "en-US"
+            "es" -> {
+                if (region == "419") return listOf("es-419", "es-MX", "es-ES")
+                "es-ES"
+            }
+            "fr" -> "fr-FR"
+            "pt" -> "pt-BR"
+            else -> return if (primary in directionsByCode) listOf(primary) else emptyList()
+        }
+        val exact = region?.let { "$primary-${it.uppercase(Locale.ROOT)}" }
+        return if (exact != null && exact != fallback && exact in directionsByCode) {
+            listOf(exact, fallback)
+        } else {
+            listOf(fallback)
+        }
+    }
 }

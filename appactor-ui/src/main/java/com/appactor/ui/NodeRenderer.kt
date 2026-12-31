@@ -32,6 +32,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.invisibleToUser
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.testTag
@@ -860,6 +861,11 @@ private fun RenderMatch(
     )
 }
 
+internal fun Modifier.containerAccessibilityLabel(node: ScreenNode): Modifier {
+    val label = node.properties["accessibilityLabel"].jsonString()?.takeIf { it.isNotBlank() } ?: return this
+    return semantics { contentDescription = label }
+}
+
 @Composable
 private fun RenderHScroll(
     node: ScreenNode,
@@ -885,6 +891,7 @@ private fun RenderHScroll(
     val outerModifier = extra
         .applyParentPlacement(node, context)
         .applyNodeFrame(node)
+        .containerAccessibilityLabel(node)
     val horizontalArrangement = if (spacing > 0f) Arrangement.spacedBy(spacing.dp) else Arrangement.Start
     val pkgCtx = LocalPackageContext.current
     if (node.children.any { it.type == "Match" || it.type == "Package" }) {

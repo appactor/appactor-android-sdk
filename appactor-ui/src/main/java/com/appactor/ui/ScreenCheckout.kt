@@ -510,6 +510,8 @@ internal fun ScreenPackageSummary.toFallbackTerms(): ScreenPackageTerms {
 }
 
 private fun resolvePeriod(pkg: AppActorPackage): Pair<String?, Int?> {
+    // A prepaid phase can have a billing period and a subscription-like package type.
+    if (pkg.fullPricePhase?.recurrenceMode == AppActorRecurrenceMode.NonRecurring) return null to null
     pkg.fullPricePhase?.period?.let { period ->
         val unit = period.unit.toWireUnit()
         if (unit != null) return unit to period.numberOfUnits
@@ -564,6 +566,9 @@ private object ScreenMoneyFormatter {
                     ?: return@synchronized null
                 val created = NumberFormat.getCurrencyInstance(locale).apply {
                     this.currency = currency
+                    val digits = currency.defaultFractionDigits.takeIf { it >= 0 } ?: 2
+                    minimumFractionDigits = digits
+                    maximumFractionDigits = digits
                 }
                 if (formatters.size >= 32) {
                     formatters.clear()

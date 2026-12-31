@@ -582,7 +582,7 @@ class AppActorUiInputsAndControlsTest {
               "compilerDigest": "b3-gate-nav",
               "minSdkVersion": "0.0.1",
               "id": "gate_nav_flow",
-              "language": "en",
+              "language": "tr",
               "direction": "ltr",
               "entry": "form",
               "screens": [
@@ -631,7 +631,7 @@ class AppActorUiInputsAndControlsTest {
         val blocked = session.applyNavigationAction(NavigationAction(type = "navigate", screen = "next"))
         assertTrue(blocked is NavigationStepResult.Failure)
         assertEquals(listOf("form"), session.navigationState.stack)
-        assertEquals("This field is required", session.fieldErrors["email"])
+        assertEquals("Bu alan zorunludur", session.fieldErrors["email"])
 
         // openSheet, dismissSheet, back, and close are never blocked by gates.
         val opened = session.applyNavigationAction(NavigationAction(type = "openSheet", screen = "help_sheet"))
@@ -654,7 +654,7 @@ class AppActorUiInputsAndControlsTest {
         assertNull(skipNode.config.getOrNull(SemanticsProperties.StateDescription))
 
         val continueNode = nodes.first { it.config.getOrNull(SemanticsProperties.TestTag) == "continue_btn" }
-        assertNotNull(continueNode.config.getOrNull(SemanticsProperties.StateDescription))
+        assertEquals("Devam etmek için zorunlu alanları doldurun", continueNode.config.getOrNull(SemanticsProperties.StateDescription))
         continueNode.config[SemanticsActions.OnClick].action!!.invoke()
         assertEquals(listOf("form"), session.navigationState.stack)
 

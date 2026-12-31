@@ -345,7 +345,7 @@ internal fun RenderImage(
             }
             Image(
                 bitmap = bitmap.asImageBitmap(),
-                contentDescription = a11yLabel,
+                contentDescription = null,
                 contentScale = contentScale,
                 alignment = alignment,
                 modifier = imageModifier,
@@ -442,7 +442,6 @@ internal fun RenderVideo(
         }
         val coroutineScope = rememberCoroutineScope()
 
-        var firstFrameRendered by remember(source, reduceMotion) { mutableStateOf(false) }
         var hasError by remember(source, reduceMotion) { mutableStateOf(false) }
         var fellBackFromCache by remember(source, reduceMotion) { mutableStateOf(false) }
         var retryEpoch by remember(source, reduceMotion) { mutableStateOf(0) }
@@ -452,8 +451,9 @@ internal fun RenderVideo(
         val isContentActive = LocalContentActive.current
         val isScreenActiveNow = context.isScreenActive && isContentActive
         val sessionPaused = context.session?.let { it.isBackgrounded || it.isCovered || !it.isVisible } == true ||
-            !isScreenActiveNow ||
-            !isInViewport
+            !context.isScreenActive
+        val playerVisible = isContentActive && isInViewport
+        var firstFrameRendered by remember(source, reduceMotion, playerVisible) { mutableStateOf(false) }
 
         var wasScreenActive by remember(source, reduceMotion) { mutableStateOf(isScreenActiveNow) }
         LaunchedEffect(isScreenActiveNow) {
@@ -499,7 +499,7 @@ internal fun RenderVideo(
             }
         }
 
-        if (shouldPlayVideo && !hasError && source != null && cacheChecked) {
+        if (shouldPlayVideo && !hasError && source != null && cacheChecked && playerVisible) {
             val currentLocalFile = resolvedLocalFile
             key(source, loop, contentMode, currentLocalFile?.absolutePath, retryEpoch, fellBackFromCache) {
                 TextureVideoPlayer(
@@ -533,7 +533,7 @@ internal fun RenderVideo(
             if (posterBitmap != null) {
                 Image(
                     bitmap = posterBitmap.asImageBitmap(),
-                    contentDescription = a11yLabel,
+                    contentDescription = null,
                     contentScale = contentScale,
                     modifier = Modifier.fillMaxSize(),
                 )
