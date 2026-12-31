@@ -17,4 +17,5 @@ internal data class AppActorScreenContext(
     val buildId: String? = null,
     val environment: String? = null,
     val packageKey: String? = null,
+    val stepId: String? = null,
 )

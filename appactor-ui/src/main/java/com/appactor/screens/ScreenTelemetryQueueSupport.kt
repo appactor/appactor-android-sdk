@@ -1,7 +1,6 @@
 package com.appactor.screens
 
 import com.appactor.screens.ScreenTelemetryQueue.Companion.BATCH_ENVELOPE_OVERHEAD_BYTES
-import com.appactor.screens.ScreenTelemetryQueue.Companion.EVENT_TYPE_SCREEN_SHOWN
 import com.appactor.screens.ScreenTelemetryQueue.Companion.MAX_BACKOFF_ATTEMPT
 import com.appactor.screens.ScreenTelemetryQueue.Companion.MAX_BATCH_BYTES
 import com.appactor.screens.ScreenTelemetryQueue.Companion.MAX_BATCH_EVENTS
@@ -347,6 +346,7 @@ internal fun ScreenTelemetryQueue.launchTrackedJob(
     synchronized(jobLock) {
         if (isClosed) return
         when (slot) {
+            JobSlot.PERSIST -> Unit
             JobSlot.DEBOUNCE -> {
                 debounceJob?.takeIf { it !== excludeJob }?.cancel()
                 debounceJob = null
@@ -373,7 +373,7 @@ internal fun ScreenTelemetryQueue.launchTrackedJob(
         when (slot) {
             JobSlot.DEBOUNCE -> debounceJob = job
             JobSlot.RETRY -> retryJob = job
-            JobSlot.FLUSH, JobSlot.NETWORK_RECOVERY -> Unit
+            JobSlot.PERSIST, JobSlot.FLUSH, JobSlot.NETWORK_RECOVERY -> Unit
         }
         job.invokeOnCompletion {
             synchronized(jobLock) {
@@ -463,7 +463,7 @@ internal fun ScreenTelemetryQueue.ensureLoadedUnlocked() {
     events.clear()
     eventByteSizes.clear()
     decoded.events
-        .filter { it.eventType == EVENT_TYPE_SCREEN_SHOWN && it.environment == environment.wireValue }
+        .filter { it.isValidFor(environment) }
         .forEach { event ->
             if (seenIds.add(event.eventId)) {
                 events += event
@@ -472,7 +472,7 @@ internal fun ScreenTelemetryQueue.ensureLoadedUnlocked() {
         }
     var mergedBuffered = false
     bufferedEvents
-        .filter { it.eventType == EVENT_TYPE_SCREEN_SHOWN && it.environment == environment.wireValue }
+        .filter { it.isValidFor(environment) }
         .forEach { event ->
             if (seenIds.add(event.eventId)) {
                 events += event
@@ -534,7 +534,7 @@ internal fun ScreenTelemetryQueue.encodedEventBytes(event: ScreenTelemetryEvent)
 internal fun ScreenTelemetryQueue.normalizeOccurredAt(raw: String): String {
     val trimmed = raw.trim()
     val parsed = runCatching { OffsetDateTime.parse(trimmed) }.getOrNull()
-    return if (parsed != null) trimmed else Instant.ofEpochMilli(clockMs()).toString()
+    return (parsed?.toInstant() ?: Instant.ofEpochMilli(clockMs())).toString()
 }
 
 internal const val DISK_ENVELOPE_OVERHEAD_BYTES: Int = 128

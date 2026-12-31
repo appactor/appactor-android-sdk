@@ -34,6 +34,7 @@ import com.appactor.screens.NavigationAction
 import com.appactor.screens.PresentationCoordinator
 import com.appactor.screens.PreparedPresentation
 import com.appactor.screens.ResolvedFlowDecoder
+import com.appactor.screens.ResolvedScreen
 import com.appactor.screens.ScreenEnvironment
 import com.appactor.screens.ScreenOperationResult
 import com.appactor.screens.ScreenRepository
@@ -43,6 +44,7 @@ import com.appactor.screens.StoreWordForms
 import com.appactor.screens.StoreWords
 import com.google.crypto.tink.subtle.Ed25519Sign
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.asCoroutineDispatcher
@@ -50,6 +52,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -79,8 +82,10 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.file.Files
 import java.security.MessageDigest
+import java.time.Instant
 import java.time.LocalDate
 import java.util.Base64
+import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -1711,6 +1716,114 @@ class AppActorUiActionsAndCheckoutTest {
         }
     }
 
+    private fun pausedQueue() = ScreenTelemetryQueue(
+        noBackupFilesDir = tempDir,
+        apiKey = apiKey,
+        baseUrl = server.url("/").toString(),
+        environment = ScreenEnvironment.PRODUCTION,
+        scope = TestScope(StandardTestDispatcher()),
+    )
+
+    private suspend fun funnelSession(
+        queue: ScreenTelemetryQueue,
+        gateway: ScreenCheckoutGateway? = null,
+        clock: () -> Double = { AppActorScreensSpi.calibratedNowSeconds() },
+    ): ScreenPresentationSession {
+        val prepared = prepareSignedPresentation(ScreenEnvironment.PRODUCTION, queue, clock)
+        val flow = twoScreenFlow()
+        return ScreenPresentationSession(
+            presentationId = prepared.presentationId,
+            flow = flow.copy(screens = flow.screens + ResolvedScreen(id = "s3") +
+                ResolvedScreen(id = "sheet", presentation = "bottomSheet")),
+            prepared = prepared,
+            ownerApiKey = apiKey,
+            checkoutGateway = gateway,
+            impressionDispatcher = Dispatchers.Unconfined,
+            mainDispatcher = Dispatchers.Unconfined,
+            dismissOnPurchase = false,
+        )
+    }
+
+    private fun ScreenPresentationSession.showFrame() {
+        setLifecycleState(visible = true, backgrounded = false, covered = false)
+        onContentRendered()
+        assertTrue(hasCommittedImpression)
+    }
+
+    @Test
+    fun `forward back and close preserve visits and attribution across UTC midnight`() = runBlocking {
+        val queue = pausedQueue()
+        var now = Instant.parse("2026-12-30T23:59:59Z").epochSecond.toDouble()
+        val session = funnelSession(queue) { now }
+        session.showFrame()
+        now += 2
+        session.showFrame()
+        session.applyNavigationAction(NavigationAction("navigate", "s2"))
+        session.applyNavigationAction(NavigationAction("back"))
+        session.applyNavigationAction(NavigationAction("navigate", "s3"))
+        session.applyNavigationAction(NavigationAction("close"))
+        session.dismiss()
+        queue.close()
+
+        val events = queue.events
+        assertEquals(
+            listOf("screen_shown", "step_viewed", "step_completed", "step_viewed", "step_viewed",
+                "step_completed", "step_viewed", "flow_dismissed"),
+            events.map { it.eventType },
+        )
+        assertEquals(listOf(null, "s1", "s1", "s2", "s1", "s1", "s3", "s3"), events.map { it.stepId })
+        assertEquals(events[1].visitId, events[2].visitId)
+        assertEquals(events[4].visitId, events[5].visitId)
+        val views = events.filter { it.eventType == "step_viewed" }
+        assertEquals(4, views.map { UUID.fromString(it.visitId) }.distinct().size)
+        assertTrue(events.all { it.presentationId == session.presentationId && it.screenId == "paywall_home" })
+        assertTrue(events.all { it.presentationDay == "2026-12-30" })
+        assertEquals("2026-12-31T00:00:01Z", events.last().occurredAt)
+        assertEquals("user_dismissed", events.last().dismissReason)
+    }
+
+    @Test
+    fun `dismissing a sheet restores the base visit without a new view`() = runBlocking {
+        val queue = pausedQueue()
+        val session = funnelSession(queue)
+        session.showFrame()
+        session.applyNavigationAction(NavigationAction("openSheet", "sheet"))
+        session.dismissSheet()
+        session.applyNavigationAction(NavigationAction("navigate", "s2", stack = "replace"))
+        session.dismiss()
+        queue.close()
+        val events = queue.events
+        assertEquals(listOf("s1", "sheet", "s2"), events.filter { it.eventType == "step_viewed" }.map { it.stepId })
+        assertEquals(events[1].visitId, events.last { it.eventType == "step_completed" }.visitId)
+        assertEquals("host_dismissed", events.last().dismissReason)
+        assertEquals("s2", events.last().stepId)
+    }
+
+    @Test
+    fun `cancel before first frame emits no funnel events`() = runBlocking {
+        val queue = pausedQueue()
+        val session = funnelSession(queue)
+        session.cancelIfUnexposed()
+        session.dismiss()
+        queue.close()
+        assertEquals(0, queue.queuedCount())
+    }
+
+    @Test
+    fun `wrapper dismissal remembers an entitled restore`() = runBlocking {
+        val queue = pausedQueue()
+        val gateway = object : ScreenCheckoutGateway by LiveAppActorCheckoutGateway {
+            override suspend fun restore() = ScreenRestoreOutcome.Success(setOf("pro"))
+        }
+        val session = funnelSession(queue, gateway)
+        session.showFrame()
+        session.handleRestoreTap("restore")
+        assertFalse(session.isDismissed)
+        session.dismiss()
+        queue.close()
+        assertEquals("restored", queue.events.last().dismissReason)
+    }
+
     @Test
     fun `screenContext preserved on live purchase stripped on preview and restore delegates`() = runBlocking {
         val capturedContexts = mutableListOf<AppActorScreensScreenContext?>()
@@ -1749,23 +1862,29 @@ class AppActorUiActionsAndCheckoutTest {
             }
         }
 
-        val livePrepared = prepareSignedPresentation(ScreenEnvironment.PRODUCTION)
+        val queue = pausedQueue()
+        val livePrepared = prepareSignedPresentation(ScreenEnvironment.PRODUCTION, queue)
         val liveSession = ScreenPresentationSession(
             presentationId = livePrepared.presentationId,
             flow = twoScreenFlow(),
             prepared = livePrepared,
             ownerApiKey = apiKey,
             checkoutGateway = gateway,
+            impressionDispatcher = Dispatchers.Unconfined,
             mainDispatcher = kotlinx.coroutines.Dispatchers.Unconfined,
             actionDispatcher = kotlinx.coroutines.Dispatchers.Unconfined,
             dismissOnPurchase = false,
         )
+        liveSession.showFrame()
+        liveSession.applyNavigationAction(NavigationAction("navigate", "s2"))
         liveSession.seedResolvedPackages(null, mapOf("annual_trial" to pkg))
         liveSession.recordDisplayedPackageTerms(null, "annual_trial", pkg.terms)
         liveSession.dispatchTapAction(
             buildJsonObject { put("type", "purchase"); put("package", "annual_trial") },
             sourceNodeId = "buy",
         )
+        assertFalse(liveSession.isDismissed)
+        liveSession.applyNavigationAction(NavigationAction("back"))
         val ctx = capturedContexts.last()
         assertNotNull(ctx)
         assertEquals("paywall", ctx!!.placementId)
@@ -1778,12 +1897,16 @@ class AppActorUiActionsAndCheckoutTest {
         assertEquals(buildId, ctx.buildId)
         assertEquals("production", ctx.environment)
         assertEquals("annual_trial", ctx.packageKey)
+        assertEquals("s2", ctx.stepId)
 
         // Restore calls restorePurchases() gateway exactly once.
         liveSession.dispatchTapAction(buildJsonObject { put("type", "restore") }, sourceNodeId = "restore")
         assertEquals(1, restoreCalls.get())
         assertEquals(ScreenRestoreOutcome.Success(setOf("pro")), liveSession.lastRestoreOutcome)
         liveSession.dismiss()
+        queue.close()
+        assertEquals("purchased", queue.events.last().dismissReason)
+        assertEquals("s1", queue.events.last().stepId)
 
         // Local preview session strips context cleanly to null (and ScreenTelemetryQueueTest verifies
         // PreparedPresentation(preview).screenContext() == null since preview manifests are blocked).
@@ -1888,6 +2011,8 @@ class AppActorUiActionsAndCheckoutTest {
 
     private suspend fun prepareSignedPresentation(
         environment: ScreenEnvironment,
+        queue: ScreenTelemetryQueue? = null,
+        clock: () -> Double = { AppActorScreensSpi.calibratedNowSeconds() },
         onShown: () -> Unit = {},
     ): PreparedPresentation {
         val envName = if (environment == ScreenEnvironment.PREVIEW) "preview" else "production"
@@ -1944,7 +2069,7 @@ class AppActorUiActionsAndCheckoutTest {
             allowInsecureLocalhost = true,
             operationEpochProvider = { 1L },
         )
-        val telemetryQueue = ScreenTelemetryQueue(
+        val telemetryQueue = queue ?: ScreenTelemetryQueue(
             noBackupFilesDir = envDir,
             apiKey = apiKey,
             baseUrl = baseUrl,
@@ -1970,6 +2095,7 @@ class AppActorUiActionsAndCheckoutTest {
             screenRepository = repository,
             runtimeSnapshotProvider = { snap },
             operationEpochProvider = { 1L },
+            nowEpochSecondsProvider = clock,
             onScreenShown = { onShown() },
             telemetryQueue = telemetryQueue,
         )
