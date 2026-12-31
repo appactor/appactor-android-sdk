@@ -11,14 +11,11 @@ import com.appactor.screens.RouteEvaluator
 import com.appactor.screens.RouteTarget
 import com.appactor.screens.jsonString
 import com.appactor.ui.ScreenPresentationSession.ActiveCallToken
-import com.google.android.gms.tasks.Task
-import com.google.android.play.core.review.ReviewManagerFactory
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -27,7 +24,9 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.put
 import java.util.UUID
-import kotlin.coroutines.resume
+
+// Reject the retired alias before unknown actions can reach a fallback router.
+internal fun JsonObject.tapActionType(): String? = this["type"].jsonString()?.takeUnless { it == "action" }
 
 /**
  * Executes purely synchronous built-in actions immediately on the main thread so navigation,
@@ -45,7 +44,7 @@ internal fun ScreenPresentationSession.dispatchSyncTapAction(
     onCrossFlowNavigate: ((JsonObject) -> Unit)? = null,
 ): Boolean {
     if (terminalFlag.get()) return true
-    val tapType = action["type"].jsonString() ?: return true
+    val tapType = action.tapActionType() ?: return true
     if (tapType == "close") {
         applyNavigationAction(NavigationAction(type = "close"))
         return true
@@ -181,7 +180,7 @@ internal suspend fun ScreenPresentationSession.dispatchTapAction(
     if (terminalFlag.get()) {
         return ScreenActionDeliveryResult(callId, ScreenActionDeliveryStatus.STALE_SUPPRESSED)
     }
-    val tapType = action["type"].jsonString()
+    val tapType = action.tapActionType()
         ?: return ScreenActionDeliveryResult(callId, ScreenActionDeliveryStatus.IGNORED)
 
     // `close` is always allowed even while store work is in flight.
@@ -197,9 +196,6 @@ internal suspend fun ScreenPresentationSession.dispatchTapAction(
     // Single-flight guard per button for async actions.
     val guardButton = buttonKey != null && tapType in setOf(
         "customAction",
-        "action",
-        "requestPermission",
-        "requestReview",
         "openUrl",
         "deepLink",
         "purchase",
@@ -241,20 +237,21 @@ internal suspend fun ScreenPresentationSession.dispatchTapAction(
             }
             "openUrl" -> handleExternalUrlTap(callId, action, sourceNodeId, context, isDeepLink = false)
             "deepLink" -> handleExternalUrlTap(callId, action, sourceNodeId, context, isDeepLink = true)
-            "requestReview", "requestPermission", "customAction", "action" -> {
+            "customAction" -> {
+                val hasTarget = action.hasPostActionTarget()
+                if (hasTarget && !passesNavigationGates()) {
+                    return ScreenActionDeliveryResult(callId, ScreenActionDeliveryStatus.IGNORED)
+                }
                 val originatingGeneration = screenGeneration.get()
-                val result = when (tapType) {
-                    "requestReview" -> handleRequestReviewTap(callId, activity)
-                    "requestPermission" -> ScreenActionDeliveryResult(callId, ScreenActionDeliveryStatus.COMPLETED)
-                    else -> handleCustomActionTap(callId, buttonKey, action, sourceNodeId)
+                val result = handleCustomActionTap(callId, buttonKey, action, sourceNodeId)
+                if (hasTarget && result.status == ScreenActionDeliveryStatus.COMPLETED &&
+                    !terminalFlag.get() && !isDismissed && screenGeneration.get() == originatingGeneration
+                ) {
+                    // Inputs can change while the handler is suspended.
+                    handleNavigationTap(callId, "navigate", buildPostActionNavigate(action), sourceNodeId, waits = true)
+                } else {
+                    result
                 }
-                if (!terminalFlag.get() && !isDismissed && screenGeneration.get() == originatingGeneration) {
-                    val navAction = buildPostActionNavigate(action)
-                    if (navAction != null) {
-                        return handleNavigationTap(callId, "navigate", navAction, sourceNodeId, waits)
-                    }
-                }
-                result
             }
             "purchase" -> handlePurchaseTap(callId, action, activity, localPackageKey, localOfferingKey)
             "restore" -> handleRestoreTap(callId)
@@ -451,30 +448,12 @@ private suspend fun ScreenPresentationSession.handleExternalUrlTap(
     )
 }
 
-private suspend fun ScreenPresentationSession.handleRequestReviewTap(
-    callId: String,
-    activity: Activity?,
-): ScreenActionDeliveryResult {
-    val startGen = screenGeneration.get()
-    val targetActivity = activity ?: currentHostActivity()
-    try {
-        reviewRequester(targetActivity)
-    } catch (e: CancellationException) {
-        throw e
-    } catch (_: Throwable) {
-        // Ignore review prompt failures so flow execution continues cleanly.
-    }
-    if (terminalFlag.get() || isDismissed || screenGeneration.get() != startGen) {
-        suppressedLateActionCount.incrementAndGet()
-        return ScreenActionDeliveryResult(callId, ScreenActionDeliveryStatus.STALE_SUPPRESSED)
-    }
-    return ScreenActionDeliveryResult(callId, ScreenActionDeliveryStatus.COMPLETED)
-}
+internal fun JsonObject.hasPostActionTarget(): Boolean =
+    !this["screen"].jsonString().isNullOrBlank() || !this["flow"].jsonString().isNullOrBlank()
 
-private fun buildPostActionNavigate(action: JsonObject): JsonObject? {
+private fun buildPostActionNavigate(action: JsonObject): JsonObject {
     val targetScreen = action["screen"].jsonString()?.takeIf { it.isNotBlank() }
     val targetFlow = action["flow"].jsonString()?.takeIf { it.isNotBlank() }
-    if (targetScreen == null && targetFlow == null) return null
     val stack = action["stack"].jsonString()?.takeIf { it.isNotBlank() } ?: "push"
     return buildJsonObject {
         put("type", "navigate")
@@ -484,35 +463,13 @@ private fun buildPostActionNavigate(action: JsonObject): JsonObject? {
     }
 }
 
-internal suspend fun defaultRequestPlayReview(activity: Activity?) {
-    if (activity == null || activity.isFinishing || activity.isDestroyed) return
-    try {
-        val manager = ReviewManagerFactory.create(activity)
-        val reviewInfo = manager.requestReviewFlow().awaitOrNull() ?: return
-        if (activity.isFinishing || activity.isDestroyed) return
-        manager.launchReviewFlow(activity, reviewInfo).awaitOrNull()
-    } catch (e: CancellationException) {
-        throw e
-    } catch (_: Throwable) {
-        // Ignore missing Play Services, non-Play devices, or Play review errors.
-    }
-}
-
-private suspend fun <T> Task<T>.awaitOrNull(): T? = suspendCancellableCoroutine { cont ->
-    addOnCompleteListener { task ->
-        if (cont.isActive) {
-            cont.resume(if (task.isSuccessful) task.result else null)
-        }
-    }
-}
-
 private suspend fun ScreenPresentationSession.handleCustomActionTap(
     callId: String,
     buttonKey: String?,
     action: JsonObject,
     sourceNodeId: String?,
 ): ScreenActionDeliveryResult {
-    val name = (action["name"].jsonString() ?: action["action"].jsonString())
+    val name = action["name"].jsonString()
         ?.trim()
         ?.takeIf { it.isNotEmpty() }
         ?: return ScreenActionDeliveryResult(callId, ScreenActionDeliveryStatus.IGNORED)
@@ -528,17 +485,11 @@ private suspend fun ScreenPresentationSession.handleCustomActionTap(
         sourceNodeId = sourceNodeId,
     )
     val handler = actionRegistry.customHandler(name)
-    val router = actionRouter
-    if (handler == null && router == null) {
+    if (handler == null) {
         if (terminalFlag.get() || isDismissed) {
             return ScreenActionDeliveryResult(callId, ScreenActionDeliveryStatus.IGNORED)
         }
         emitEvent(ScreenEvent.CustomAction(name = name, payload = payload))
-        if (hasEventListener) {
-            lastCustomActionStatus = ScreenActionDeliveryStatus.COMPLETED
-            lastActionMessage = "customAction $name"
-            return ScreenActionDeliveryResult(callId, ScreenActionDeliveryStatus.COMPLETED, value = payload)
-        }
         lastCustomActionStatus = ScreenActionDeliveryStatus.UNAVAILABLE
         lastActionMessage = "No handler registered for '$name'."
         return ScreenActionDeliveryResult(callId, ScreenActionDeliveryStatus.UNAVAILABLE)
@@ -554,12 +505,7 @@ private suspend fun ScreenPresentationSession.handleCustomActionTap(
             actionCtx = actionCtx,
             timeoutMs = ScreenActionRegistry.CUSTOM_ACTION_TIMEOUT_MS,
         ) {
-            if (handler != null) {
-                handler.handle(actionCtx.toPublic())
-            } else {
-                router!!.dispatch(action, sourceNodeId)
-                ScreenCustomActionResult.Completed()
-            }
+            handler.handle(actionCtx.toPublic())
         }
     } finally {
         if (actionBusy != null && busyActionKey == actionBusy) {
@@ -654,6 +600,8 @@ private suspend fun ScreenPresentationSession.executeCustomActionWithTimeout(
             ScreenActionDeliveryStatus.PENDING -> "Action '${actionCtx.name}' pending"
             ScreenActionDeliveryStatus.TIMED_OUT -> "Action '${actionCtx.name}' timed out (15s cap)"
             ScreenActionDeliveryStatus.CANCELLED -> "Action '${actionCtx.name}' cancelled"
+            ScreenActionDeliveryStatus.DENIED -> "Action '${actionCtx.name}' denied"
+            ScreenActionDeliveryStatus.RESTRICTED -> "Action '${actionCtx.name}' restricted"
             ScreenActionDeliveryStatus.FAILED -> "Action '${actionCtx.name}' failed: ${finalResult.message.orEmpty()}"
             ScreenActionDeliveryStatus.IGNORED -> "Action '${actionCtx.name}' ignored"
             ScreenActionDeliveryStatus.UNAVAILABLE -> "Action '${actionCtx.name}' unavailable"
@@ -713,12 +661,12 @@ private fun mapCustomActionResult(
     )
     ScreenCustomActionResult.Denied -> ScreenActionDeliveryResult(
         callId,
-        ScreenActionDeliveryStatus.IGNORED,
+        ScreenActionDeliveryStatus.DENIED,
         message = "denied",
     )
     ScreenCustomActionResult.Restricted -> ScreenActionDeliveryResult(
         callId,
-        ScreenActionDeliveryStatus.IGNORED,
+        ScreenActionDeliveryStatus.RESTRICTED,
         message = "restricted",
     )
     ScreenCustomActionResult.Unavailable -> ScreenActionDeliveryResult(

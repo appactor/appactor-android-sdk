@@ -15,6 +15,7 @@ import com.appactor.android.spi.AppActorScreensScreenContext
 import com.appactor.android.spi.AppActorScreensSpi
 import com.appactor.android.spi.InternalAppActorScreensApi
 import com.appactor.screens.ConditionContext
+import com.appactor.screens.FlowDismissReason
 import com.appactor.screens.FlowStateStore
 import com.appactor.screens.NavigationAction
 import com.appactor.screens.NavigationErrorReason
@@ -77,7 +78,6 @@ internal class ScreenPresentationSession(
     val placementKey: String? = null,
     val dismissOnPurchase: Boolean = true,
     private val globalEventListener: () -> ((String?, ScreenEvent) -> Unit)? = { AppActorUI.onEvent },
-    internal val reviewRequester: suspend (Activity?) -> Unit = ::defaultRequestPlayReview,
 ) {
     val isOfflineFallback: Boolean = prepared?.isOfflineFallback ?: false
     val stateStore: FlowStateStore = FlowStateStore(flow.state)
@@ -131,6 +131,10 @@ internal class ScreenPresentationSession(
 
     var lastActionMessage: String? by mutableStateOf(null)
         internal set
+
+    // Wrappers may dismiss from a purchase/restore callback or after a later store attempt.
+    @Volatile
+    internal var checkoutDismissReason: FlowDismissReason? = null
 
     internal val suppressedLateActionCount = AtomicInteger(0)
 
@@ -269,7 +273,6 @@ internal class ScreenPresentationSession(
     private var hostActivityRef: WeakReference<Activity>? = null
     private val consumedAutoNavigateScreens = ConcurrentHashMap.newKeySet<String>()
     private val activeAutoNavigateControllers = ConcurrentHashMap<String, AutoNavigateController>()
-    private val firedOnAppearScreenIds = mutableSetOf<String>()
 
     init {
         stateStore.selectedPackageId = selectedPackageKey
@@ -645,33 +648,20 @@ internal class ScreenPresentationSession(
             return
         }
         if (!impressionScheduled.compareAndSet(false, true)) return
+        val firstStepId = NavigationStateMachine.activeScreenOf(navigationState)
+        val visibleAt = handle.nowEpochSecondsProvider()
         impressionScope.launch {
             if (terminalFlag.get()) return@launch
-            var committed = false
-            try {
-                committed = handle.commitFirstVisibleFrame()
-                if (committed && terminalFlag.get()) {
-                    handle.dismiss()
-                    return@launch
-                }
-                withContext(mainDispatcher) {
-                    if (terminalFlag.get()) {
-                        if (committed) {
-                            handle.dismiss()
-                        }
-                        return@withContext
-                    }
-                    if (committed) {
-                        hasCommittedImpression = true
-                        emitPresentedOnce()
-                    } else {
-                        // PreparedPresentation aborted (e.g. revision blocked or identity changed); close cleanly.
-                        dismiss()
-                    }
-                }
-            } finally {
-                if (committed && terminalFlag.get()) {
-                    handle.dismiss()
+            val committed = handle.commitFirstVisibleFrame(firstStepId, visibleAt)
+            // Only the terminal caller closes the handle, preserving its reason if commit races dismissal.
+            withContext(mainDispatcher) {
+                if (terminalFlag.get()) return@withContext
+                if (committed) {
+                    hasCommittedImpression = true
+                    emitPresentedOnce()
+                } else {
+                    // PreparedPresentation aborted (e.g. revision blocked or identity changed).
+                    dismiss()
                 }
             }
         }
@@ -714,6 +704,16 @@ internal class ScreenPresentationSession(
             }
             navigationState = result.state
             if (!result.dismissedFlow && nextScreenId != null && nextScreenId != previousScreenId) {
+                if (impressionScheduled.get() && action.type != null) {
+                    val telemetryAction = if (
+                        action.type == "back" && previousSheetScreenId != null && nextSheetScreenId == null
+                    ) {
+                        "dismissSheet"
+                    } else {
+                        action.type
+                    }
+                    prepared?.onStepChanged(telemetryAction, nextScreenId)
+                }
                 when {
                     previousSheetScreenId == null &&
                         nextSheetScreenId != null &&
@@ -753,7 +753,7 @@ internal class ScreenPresentationSession(
                 reconcileActiveScreenState()
             }
             if (result.dismissedFlow) {
-                dismiss()
+                dismiss(FlowDismissReason.USER_DISMISSED)
             }
         }
         return result
@@ -887,31 +887,6 @@ internal class ScreenPresentationSession(
         }
     }
 
-    internal fun isScreenForegroundActive(): Boolean =
-        !terminalFlag.get() && !isDismissed && isVisible && !isBackgrounded && !isCovered
-
-    internal fun shouldScheduleOnAppear(screenId: String): Boolean =
-        isScreenForegroundActive() &&
-            synchronized(firedOnAppearScreenIds) { screenId !in firedOnAppearScreenIds }
-
-    internal fun handleOnAppearFired(
-        screenId: String,
-        action: JsonObject,
-        expectedGeneration: Long,
-        activity: Activity? = null,
-    ): Job? {
-        if (!isScreenForegroundActive()) return null
-        if (NavigationStateMachine.activeScreenOf(navigationState) != screenId) return null
-        if (screenGeneration.get() != expectedGeneration) return null
-        val marked = synchronized(firedOnAppearScreenIds) { firedOnAppearScreenIds.add(screenId) }
-        if (!marked) return null
-        return launchTapAction(
-            action = action,
-            sourceNodeId = "$screenId:onAppear",
-            activity = activity,
-        )
-    }
-
     /**
      * Fires an `<AutoNavigate>` action once per visit for [screenId], evaluating its `<Route>` rules
      * against [conditionContext].
@@ -963,7 +938,7 @@ internal class ScreenPresentationSession(
         cancelTimersAndClearState()
         prepared?.let { handle ->
             if (!handle.cancelIfUnexposed()) {
-                handle.dismiss()
+                handle.dismiss(checkoutDismissReason ?: FlowDismissReason.HOST_DISMISSED)
             }
         }
         onRegistryRemove(presentationId)
@@ -980,12 +955,12 @@ internal class ScreenPresentationSession(
      * Terminally closes this presentation, cancelling pending timers, clearing in-memory state,
      * removing it from the session registry, and releasing the presentation lock. Idempotent.
      */
-    public fun dismiss() {
+    public fun dismiss(reason: FlowDismissReason = FlowDismissReason.HOST_DISMISSED) {
         if (!terminalFlag.compareAndSet(false, true)) return
         val cb = onDismissCallback
         onDismissCallback = null
         cancelTimersAndClearState()
-        prepared?.dismiss()
+        prepared?.dismiss(checkoutDismissReason ?: reason)
         onRegistryRemove(presentationId)
         isDismissed = true
         val dismissedHook = onSessionDismissed
@@ -1061,7 +1036,6 @@ internal class ScreenPresentationSession(
             placementKey: String? = null,
             dismissOnPurchase: Boolean = true,
             globalEventListener: () -> ((String?, ScreenEvent) -> Unit)? = { AppActorUI.onEvent },
-            reviewRequester: suspend (Activity?) -> Unit = ::defaultRequestPlayReview,
         ): ScreenPresentationSession = ScreenPresentationSession(
             presentationId = UUID.randomUUID().toString(),
             flow = flow,
@@ -1086,7 +1060,6 @@ internal class ScreenPresentationSession(
             placementKey = placementKey,
             dismissOnPurchase = dismissOnPurchase,
             globalEventListener = globalEventListener,
-            reviewRequester = reviewRequester,
         )
     }
 }

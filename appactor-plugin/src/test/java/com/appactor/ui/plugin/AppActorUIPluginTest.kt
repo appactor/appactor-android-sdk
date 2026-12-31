@@ -163,7 +163,6 @@ class AppActorUIPluginTest {
             setOf(
                 UiPluginModels.EVENT_SCREEN_EVENT,
                 UiPluginModels.EVENT_SCREEN_ACTION_REQUESTED,
-                UiPluginModels.EVENT_SCREEN_PERMISSION_REQUESTED,
                 UiPluginModels.EVENT_SCREEN_URL_OPEN_REQUESTED,
             ),
             contractEvents,
@@ -225,6 +224,37 @@ class AppActorUIPluginTest {
         ).getValue("error").jsonObject
         assertEquals(3007, blocked.getValue("code").jsonPrimitive.int)
         assertEquals("future_cap, another_cap", blocked.getValue("detail").jsonPrimitive.content)
+    }
+
+    @Test
+    fun `custom action bridge preserves non-completed replies`() = runBlocking {
+        val host = FakeHost()
+        val events = CopyOnWriteArrayList<Pair<String, JsonObject>>()
+        val listener = UiPluginEventListener { name, json -> events.add(name to parse(json)) }
+        val router = UiPluginRouter(activityProvider = { null }, listenerProvider = { listener }, host = host)
+        router.route("register_screen_action", """{"name":"save"}""")
+        val handler = host.actionHandlers.getValue("save")
+        val replies = mapOf(
+            "cancelled" to ScreenCustomActionResult.Cancelled,
+            "denied" to ScreenCustomActionResult.Denied,
+            "restricted" to ScreenCustomActionResult.Restricted,
+            "failed" to ScreenCustomActionResult.Failed(),
+            "unavailable" to ScreenCustomActionResult.Unavailable,
+            "ignored" to ScreenCustomActionResult.Ignored,
+        )
+        for ((status, expected) in replies) {
+            events.clear()
+            val result = async { handler.handle(com.appactor.ui.ScreenActionContext("save", "s1")) }
+            val request = awaitEvent(events, "screen_action_requested")
+            val callId = request.getValue("call_id").jsonPrimitive.content
+            val actionId = request.getValue("action_id").jsonPrimitive.content
+            val reply = router.route(
+                "complete_screen_action",
+                """{"call_id":"$callId","action_id":"$actionId","status":"$status"}""",
+            )
+            assertTrue(status, parse(reply).getValue("success").jsonObject.getValue("accepted").jsonPrimitive.boolean)
+            assertEquals(status, expected, result.await())
+        }
     }
 
     @Test
@@ -346,7 +376,7 @@ class AppActorUIPluginTest {
     }
 
     @Test
-    fun `permission bridge routes act as validating no-op stubs and url handler supports single completion`() = runBlocking {
+    fun `url handler supports single completion`() = runBlocking {
         val host = FakeHost()
         val events = CopyOnWriteArrayList<Pair<String, JsonObject>>()
         val listener = UiPluginEventListener { name, json ->
@@ -354,29 +384,6 @@ class AppActorUIPluginTest {
         }
         val router = UiPluginRouter(activityProvider = { null }, listenerProvider = { listener }, host = host)
 
-        assertEquals("""{"success":true}""", router.route("set_permission_handler_enabled", """{"enabled":true}"""))
-        assertEquals("""{"success":true}""", router.route("set_permission_handler_enabled", """{"enabled":false}"""))
-        assertEquals(
-            1002,
-            parse(router.route("set_permission_handler_enabled", """{"enabled":"yes"}"""))
-                .getValue("error").jsonObject.getValue("code").jsonPrimitive.int,
-        )
-        assertFalse(
-            parse(router.route("complete_permission_request", """{"call_id":"p1","status":"granted"}"""))
-                .getValue("success").jsonObject.getValue("accepted").jsonPrimitive.boolean,
-        )
-        assertEquals(
-            1002,
-            parse(router.route("complete_permission_request", """{"call_id":"   ","status":"granted"}"""))
-                .getValue("error").jsonObject.getValue("code").jsonPrimitive.int,
-        )
-        assertEquals(
-            1002,
-            parse(router.route("complete_permission_request", """{"call_id":"p1","status":"invalid"}"""))
-                .getValue("error").jsonObject.getValue("code").jsonPrimitive.int,
-        )
-
-        events.clear()
         assertEquals("""{"success":true}""", router.route("set_url_opener_enabled", """{"enabled":true}"""))
         val opener = requireNotNull(host.urlOpener)
         val urlJob = async {
@@ -650,20 +657,32 @@ class AppActorUIPluginTest {
         val events = listOf(
             ScreenEvent.Presented to """{"presentation_id":"p1","type":"presented"}""",
             ScreenEvent.Dismissed to """{"presentation_id":"p1","type":"dismissed"}""",
-            ScreenEvent.Purchase(ScreenPurchaseOutcome.Success(setOf("z", "a"), "sku_1")) to
-                """{"presentation_id":"p1","type":"purchase","package_key":null,"transaction_id":null,"outcome":"success","product_id":"sku_1","active_entitlement_keys":["a","z"],"code":null,"message":null}""",
-            ScreenEvent.Purchase(ScreenPurchaseOutcome.Queued("sku_2")) to
-                """{"presentation_id":"p1","type":"purchase","package_key":null,"transaction_id":null,"outcome":"queued","product_id":"sku_2","active_entitlement_keys":null,"code":null,"message":null}""",
-            ScreenEvent.Purchase(ScreenPurchaseOutcome.Pending) to
-                """{"presentation_id":"p1","type":"purchase","package_key":null,"transaction_id":null,"outcome":"pending","product_id":null,"active_entitlement_keys":null,"code":null,"message":null}""",
-            ScreenEvent.Purchase(ScreenPurchaseOutcome.Cancelled) to
-                """{"presentation_id":"p1","type":"purchase","package_key":null,"transaction_id":null,"outcome":"cancelled","product_id":null,"active_entitlement_keys":null,"code":null,"message":null}""",
-            ScreenEvent.Purchase(ScreenPurchaseOutcome.Failed("declined", "E_PAY")) to
-                """{"presentation_id":"p1","type":"purchase","package_key":null,"transaction_id":null,"outcome":"failed","product_id":null,"active_entitlement_keys":null,"code":"E_PAY","message":"declined"}""",
-            ScreenEvent.Restore(ScreenRestoreOutcome.Success(setOf("pro"))) to
-                """{"presentation_id":"p1","type":"restore","outcome":"success","active_entitlement_count":1,"active_entitlement_keys":["pro"],"message":null}""",
+            ScreenEvent.Purchase(ScreenPurchaseOutcome.Success("annual", "sku", "GPA.123", setOf("pro", "ads"))) to
+                """{"presentation_id":"p1","type":"purchase","outcome":"success","package_key":"annual","product_id":"sku","transaction_id":"GPA.123","active_entitlement_keys":["ads","pro"],"code":null,"message":null}""",
+            ScreenEvent.Purchase(ScreenPurchaseOutcome.Success("annual", "sku", null, emptySet())) to
+                """{"presentation_id":"p1","type":"purchase","outcome":"success","package_key":"annual","product_id":"sku","transaction_id":null,"active_entitlement_keys":[],"code":null,"message":null}""",
+            ScreenEvent.Purchase(ScreenPurchaseOutcome.Queued("annual", "sku", "GPA.124")) to
+                """{"presentation_id":"p1","type":"purchase","outcome":"queued","package_key":"annual","product_id":"sku","transaction_id":"GPA.124","active_entitlement_keys":null,"code":null,"message":null}""",
+            ScreenEvent.Purchase(ScreenPurchaseOutcome.Queued("annual", "sku", null, emptySet())) to
+                """{"presentation_id":"p1","type":"purchase","outcome":"queued","package_key":"annual","product_id":"sku","transaction_id":null,"active_entitlement_keys":[],"code":null,"message":null}""",
+            ScreenEvent.Purchase(ScreenPurchaseOutcome.Queued("annual", "sku", "GPA.125", setOf("pro", "ads"))) to
+                """{"presentation_id":"p1","type":"purchase","outcome":"queued","package_key":"annual","product_id":"sku","transaction_id":"GPA.125","active_entitlement_keys":["ads","pro"],"code":null,"message":null}""",
+            ScreenEvent.Purchase(ScreenPurchaseOutcome.Pending("annual", "sku")) to
+                """{"presentation_id":"p1","type":"purchase","outcome":"pending","package_key":"annual","product_id":"sku","transaction_id":null,"active_entitlement_keys":null,"code":null,"message":null}""",
+            ScreenEvent.Purchase(ScreenPurchaseOutcome.Cancelled("annual", "sku")) to
+                """{"presentation_id":"p1","type":"purchase","outcome":"cancelled","package_key":"annual","product_id":"sku","transaction_id":null,"active_entitlement_keys":null,"code":null,"message":null}""",
+            ScreenEvent.Purchase(ScreenPurchaseOutcome.Failed("annual", "sku", "declined", "PURCHASE_FAILED")) to
+                """{"presentation_id":"p1","type":"purchase","outcome":"failed","package_key":"annual","product_id":"sku","transaction_id":null,"active_entitlement_keys":null,"code":"PURCHASE_FAILED","message":"declined"}""",
+            ScreenEvent.Purchase(ScreenPurchaseOutcome.Failed("annual", null, "unavailable")) to
+                """{"presentation_id":"p1","type":"purchase","outcome":"failed","package_key":"annual","product_id":null,"transaction_id":null,"active_entitlement_keys":null,"code":null,"message":"unavailable"}""",
+            ScreenEvent.Restore(ScreenRestoreOutcome.Success(setOf("pro", "ads"))) to
+                """{"presentation_id":"p1","type":"restore","outcome":"success","active_entitlement_count":2,"active_entitlement_keys":["ads","pro"],"code":null,"message":null}""",
+            ScreenEvent.Restore(ScreenRestoreOutcome.Success(emptySet())) to
+                """{"presentation_id":"p1","type":"restore","outcome":"success","active_entitlement_count":0,"active_entitlement_keys":[],"code":null,"message":null}""",
+            ScreenEvent.Restore(ScreenRestoreOutcome.Failed("offline", "NETWORK")) to
+                """{"presentation_id":"p1","type":"restore","outcome":"failed","active_entitlement_count":null,"active_entitlement_keys":null,"code":"NETWORK","message":"offline"}""",
             ScreenEvent.Restore(ScreenRestoreOutcome.Failed("offline")) to
-                """{"presentation_id":"p1","type":"restore","outcome":"failed","active_entitlement_count":null,"active_entitlement_keys":null,"message":"offline"}""",
+                """{"presentation_id":"p1","type":"restore","outcome":"failed","active_entitlement_count":null,"active_entitlement_keys":null,"code":null,"message":"offline"}""",
             ScreenEvent.CustomAction("login_tapped", "home") to
                 """{"presentation_id":"p1","type":"custom_action","name":"login_tapped","payload":"home"}""",
             ScreenEvent.CustomAction("skip", null) to
@@ -685,7 +704,7 @@ class AppActorUIPluginTest {
             assertEquals(parse(expected), encoded)
             when (event) {
                 is ScreenEvent.Purchase -> assertEquals(9, encoded.size)
-                is ScreenEvent.Restore -> assertEquals(6, encoded.size)
+                is ScreenEvent.Restore -> assertEquals(7, encoded.size)
                 else -> Unit
             }
         }

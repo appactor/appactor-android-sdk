@@ -1,5 +1,7 @@
 package com.appactor.ui
 
+import java.util.Objects
+
 /**
  * Target backend environment override for [AppActorUI] screen resolution and telemetry.
  */
@@ -138,46 +140,90 @@ public sealed interface ScreenEvent {
  * Distinct outcome of a store purchase initiated from a presented screen.
  */
 public sealed interface ScreenPurchaseOutcome {
+    /** Package lookup key, or null if checkout failed before a package was selected. */
+    public val packageKey: String?
+    public val productId: String?
+
+    /** Google Play order ID when available. A purchase token is never used here. */
+    public val transactionId: String? get() = null
+
+    /** Null without customer info. An empty set means the customer has no active entitlements. */
+    public val activeEntitlementKeys: Set<String>? get() = null
+    public val code: String? get() = null
+    public val message: String? get() = null
+
     /** Purchase completed and verified with the current [activeEntitlementKeys]. */
     public class Success(
-        public val activeEntitlementKeys: Set<String> = emptySet(),
-        public val productId: String? = null,
+        override val packageKey: String,
+        override val productId: String?,
+        override val transactionId: String? = null,
+        override val activeEntitlementKeys: Set<String> = emptySet(),
     ) : ScreenPurchaseOutcome {
         override fun equals(other: Any?): Boolean =
-            other is Success &&
-                activeEntitlementKeys == other.activeEntitlementKeys &&
-                productId == other.productId
+            other is Success && packageKey == other.packageKey && productId == other.productId &&
+                transactionId == other.transactionId && activeEntitlementKeys == other.activeEntitlementKeys
 
-        override fun hashCode(): Int =
-            31 * activeEntitlementKeys.hashCode() + (productId?.hashCode() ?: 0)
-
+        override fun hashCode(): Int = Objects.hash(packageKey, productId, transactionId, activeEntitlementKeys)
         override fun toString(): String =
-            "Success(activeEntitlementKeys=$activeEntitlementKeys, productId=$productId)"
+            "Success(packageKey=$packageKey, productId=$productId, transactionId=$transactionId, " +
+                "activeEntitlementKeys=$activeEntitlementKeys)"
     }
 
     /** Store checkout succeeded, and receipt verification is queued for retry. */
-    public class Queued(public val productId: String? = null) : ScreenPurchaseOutcome {
-        override fun equals(other: Any?): Boolean = other is Queued && productId == other.productId
-        override fun hashCode(): Int = productId?.hashCode() ?: 0
-        override fun toString(): String = "Queued(productId=$productId)"
+    public class Queued(
+        override val packageKey: String,
+        override val productId: String?,
+        override val transactionId: String? = null,
+        override val activeEntitlementKeys: Set<String>? = null,
+    ) : ScreenPurchaseOutcome {
+        override fun equals(other: Any?): Boolean =
+            other is Queued && packageKey == other.packageKey && productId == other.productId &&
+                transactionId == other.transactionId && activeEntitlementKeys == other.activeEntitlementKeys
+
+        override fun hashCode(): Int = Objects.hash(packageKey, productId, transactionId, activeEntitlementKeys)
+        override fun toString(): String =
+            "Queued(packageKey=$packageKey, productId=$productId, transactionId=$transactionId, " +
+                "activeEntitlementKeys=$activeEntitlementKeys)"
     }
 
     /** Purchase is awaiting deferred approval from the store. */
-    public data object Pending : ScreenPurchaseOutcome
+    public class Pending(
+        override val packageKey: String,
+        override val productId: String?,
+    ) : ScreenPurchaseOutcome {
+        override fun equals(other: Any?): Boolean =
+            other is Pending && packageKey == other.packageKey && productId == other.productId
+
+        override fun hashCode(): Int = Objects.hash(packageKey, productId)
+        override fun toString(): String = "Pending(packageKey=$packageKey, productId=$productId)"
+    }
 
     /** User cancelled checkout or dismissed a price-change confirmation dialog. */
-    public data object Cancelled : ScreenPurchaseOutcome
+    public class Cancelled(
+        override val packageKey: String,
+        override val productId: String?,
+    ) : ScreenPurchaseOutcome {
+        override fun equals(other: Any?): Boolean =
+            other is Cancelled && packageKey == other.packageKey && productId == other.productId
+
+        override fun hashCode(): Int = Objects.hash(packageKey, productId)
+        override fun toString(): String = "Cancelled(packageKey=$packageKey, productId=$productId)"
+    }
 
     /** Checkout or verification failed with a displayable [message] and optional [code]. */
     public class Failed(
-        public val message: String,
-        public val code: String? = null,
+        override val packageKey: String?,
+        override val productId: String?,
+        override val message: String,
+        override val code: String? = null,
     ) : ScreenPurchaseOutcome {
         override fun equals(other: Any?): Boolean =
-            other is Failed && message == other.message && code == other.code
+            other is Failed && packageKey == other.packageKey && productId == other.productId &&
+                message == other.message && code == other.code
 
-        override fun hashCode(): Int = 31 * message.hashCode() + (code?.hashCode() ?: 0)
-        override fun toString(): String = "Failed(message=$message, code=$code)"
+        override fun hashCode(): Int = Objects.hash(packageKey, productId, message, code)
+        override fun toString(): String =
+            "Failed(packageKey=$packageKey, productId=$productId, message=$message, code=$code)"
     }
 }
 
@@ -196,11 +242,16 @@ public sealed interface ScreenRestoreOutcome {
         override fun toString(): String = "Success(activeEntitlementKeys=$activeEntitlementKeys)"
     }
 
-    /** Restore failed with a displayable [message]. */
-    public class Failed(public val message: String) : ScreenRestoreOutcome {
-        override fun equals(other: Any?): Boolean = other is Failed && message == other.message
-        override fun hashCode(): Int = message.hashCode()
-        override fun toString(): String = "Failed(message=$message)"
+    /** Restore failed with a displayable [message] and optional [code]. */
+    public class Failed(
+        public val message: String,
+        public val code: String? = null,
+    ) : ScreenRestoreOutcome {
+        override fun equals(other: Any?): Boolean =
+            other is Failed && message == other.message && code == other.code
+
+        override fun hashCode(): Int = Objects.hash(message, code)
+        override fun toString(): String = "Failed(message=$message, code=$code)"
     }
 }
 

@@ -214,7 +214,7 @@ class AppActorUiPublicSurfaceTest {
                     resolved: ResolvedCheckoutPackage,
                     expectedPricingPhases: List<AppActorPricingPhase>,
                     screenContext: AppActorScreensScreenContext?,
-                ): ScreenPurchaseOutcome = ScreenPurchaseOutcome.Cancelled
+                ): ScreenPurchaseOutcome = ScreenPurchaseOutcome.Cancelled(resolved.lookupKey, resolved.productId)
 
                 override suspend fun restore(): ScreenRestoreOutcome =
                     ScreenRestoreOutcome.Success(setOf("pro"))
@@ -242,13 +242,6 @@ class AppActorUiPublicSurfaceTest {
             buildJsonObject { put("type", "customAction"); put("name", "boom") },
             sourceNodeId = "b2",
         )
-
-        // Legacy requestPermission is a forward-compatible no-op.
-        val legacyPerm = session.dispatchTapAction(
-            buildJsonObject { put("type", "requestPermission"); put("permission", "Notifications") },
-            sourceNodeId = "b_known_perm",
-        )
-        assertEquals(ScreenActionDeliveryStatus.COMPLETED, legacyPerm.status)
 
         // Cross-flow navigation, offer code redemption, manage subscriptions fallthrough, and restore.
         session.dispatchTapAction(
@@ -337,7 +330,7 @@ class AppActorUiPublicSurfaceTest {
             },
             sourceNodeId = "b_login",
         )
-        assertEquals(ScreenActionDeliveryStatus.COMPLETED, loginRes.status)
+        assertEquals(ScreenActionDeliveryStatus.UNAVAILABLE, loginRes.status)
 
         val skipRes = session.dispatchTapAction(
             buildJsonObject {
@@ -346,7 +339,7 @@ class AppActorUiPublicSurfaceTest {
             },
             sourceNodeId = "b_skip",
         )
-        assertEquals(ScreenActionDeliveryStatus.COMPLETED, skipRes.status)
+        assertEquals(ScreenActionDeliveryStatus.UNAVAILABLE, skipRes.status)
 
         val blankRes = session.dispatchTapAction(
             buildJsonObject {
@@ -367,7 +360,7 @@ class AppActorUiPublicSurfaceTest {
         )
         assertEquals(ScreenActionDeliveryStatus.COMPLETED, regRes.status)
 
-        // Post-action navigation still runs after unregistered direct CustomAction.
+        // Passive events never authorize post-action navigation.
         val navRes = session.dispatchTapAction(
             buildJsonObject {
                 put("type", "customAction")
@@ -376,8 +369,9 @@ class AppActorUiPublicSurfaceTest {
             },
             sourceNodeId = "b_nav",
         )
-        assertEquals(ScreenActionDeliveryStatus.COMPLETED, navRes.status)
-        assertEquals(listOf("s1", "s2"), session.navigationState.stack)
+        assertEquals(ScreenActionDeliveryStatus.UNAVAILABLE, navRes.status)
+        assertEquals(ScreenActionDeliveryStatus.UNAVAILABLE, session.lastCustomActionStatus)
+        assertEquals(listOf("s1"), session.navigationState.stack)
 
         assertEquals(
             listOf(
@@ -709,12 +703,12 @@ class AppActorUiPublicSurfaceTest {
         ScreenPresentationSessionRegistry.put(previewSession)
         assertTrue(AppActorUI.isPresenting)
 
-        // hasEventListener recognizes global onEvent even when per-session onEvent is null.
+        // A global listener receives the event without completing the action.
         val customRes = previewSession.dispatchTapAction(
             buildJsonObject { put("type", "customAction"); put("name", "open_help") },
             sourceNodeId = "b_help",
         )
-        assertEquals(ScreenActionDeliveryStatus.COMPLETED, customRes.status)
+        assertEquals(ScreenActionDeliveryStatus.UNAVAILABLE, customRes.status)
         placementSession.emitEvent(ScreenEvent.Presented)
 
         assertEquals(
@@ -757,7 +751,7 @@ class AppActorUiPublicSurfaceTest {
 
         fun createSession(
             dismissOnPurchase: Boolean,
-            purchaseOutcome: ScreenPurchaseOutcome = ScreenPurchaseOutcome.Cancelled,
+            purchaseOutcome: ScreenPurchaseOutcome = ScreenPurchaseOutcome.Cancelled("annual", "pro_annual"),
             restoreOutcome: ScreenRestoreOutcome = ScreenRestoreOutcome.Success(emptySet()),
             onEvent: ((ScreenEvent) -> Unit)? = null,
         ): ScreenPresentationSession = ScreenPresentationSession.local(
@@ -788,8 +782,9 @@ class AppActorUiPublicSurfaceTest {
 
         // Auto-dismissing outcomes: event fires BEFORE Dismissed with store lock released.
         for (outcome in listOf(
-            ScreenPurchaseOutcome.Success(setOf("pro"), "pro_annual"),
-            ScreenPurchaseOutcome.Queued("pro_annual"),
+            ScreenPurchaseOutcome.Success("annual", "pro_annual", "GPA.1", setOf("pro")),
+            ScreenPurchaseOutcome.Queued("annual", "pro_annual"),
+            ScreenPurchaseOutcome.Queued("annual", "pro_annual", "GPA.2", emptySet()),
         )) {
             val events = mutableListOf<ScreenEvent>()
             var busyDuringEvent: Boolean? = null
@@ -834,9 +829,9 @@ class AppActorUiPublicSurfaceTest {
 
         // Non-dismissing outcomes keep session open.
         for (outcome in listOf(
-            ScreenPurchaseOutcome.Pending,
-            ScreenPurchaseOutcome.Cancelled,
-            ScreenPurchaseOutcome.Failed("declined"),
+            ScreenPurchaseOutcome.Pending("annual", "pro_annual"),
+            ScreenPurchaseOutcome.Cancelled("annual", "pro_annual"),
+            ScreenPurchaseOutcome.Failed("annual", "pro_annual", "declined", "PURCHASE_FAILED"),
         )) {
             val session = createSession(dismissOnPurchase = true, purchaseOutcome = outcome)
             session.dispatchTapAction(
@@ -845,14 +840,18 @@ class AppActorUiPublicSurfaceTest {
             )
             assertFalse("Expected session to stay open for $outcome", session.isDismissed)
         }
-        val emptyRestore = createSession(dismissOnPurchase = true, restoreOutcome = ScreenRestoreOutcome.Success(emptySet()))
-        emptyRestore.dispatchTapAction(buildJsonObject { put("type", "restore") }, sourceNodeId = "restore")
-        assertFalse(emptyRestore.isDismissed)
+        for (outcome in listOf(ScreenRestoreOutcome.Success(emptySet()), ScreenRestoreOutcome.Failed("offline", "NETWORK"))) {
+            val events = mutableListOf<ScreenEvent>()
+            val session = createSession(dismissOnPurchase = true, restoreOutcome = outcome) { events.add(it) }
+            session.dispatchTapAction(buildJsonObject { put("type", "restore") }, sourceNodeId = "restore")
+            assertFalse(session.isDismissed)
+            assertEquals(listOf(ScreenEvent.Restore(outcome)), events)
+        }
 
         // dismissOnPurchase = false keeps session open on Success and non-empty Restore.
         val keepOpen = createSession(
             dismissOnPurchase = false,
-            purchaseOutcome = ScreenPurchaseOutcome.Success(setOf("pro"), "pro_annual"),
+            purchaseOutcome = ScreenPurchaseOutcome.Success("annual", "pro_annual", "GPA.1", setOf("pro")),
             restoreOutcome = ScreenRestoreOutcome.Success(setOf("pro")),
         )
         keepOpen.dispatchTapAction(

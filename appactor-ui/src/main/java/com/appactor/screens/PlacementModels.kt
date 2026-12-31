@@ -117,9 +117,11 @@ internal class PreparedPresentation internal constructor(
     internal val environment: String,
     internal val pack: VerifiedScreenPack,
     internal val isOfflineFallback: Boolean,
-    private val commitAction: () -> Boolean,
-    private val dismissAction: () -> Unit,
+    private val commitAction: (String?, Double) -> Boolean,
+    internal val nowEpochSecondsProvider: () -> Double,
+    private val dismissAction: (FlowDismissReason) -> Unit,
     private val cancelAction: () -> Unit,
+    private val navigationAction: (String, String) -> Unit = { _, _ -> },
     private val cancelIfUnexposedAction: () -> Boolean = {
         cancelAction()
         true
@@ -129,11 +131,19 @@ internal class PreparedPresentation internal constructor(
      * Atomically commits sticky assignment, frequency impression, and emits `screen_shown`
      * strictly once while the presentation is active and the operation epoch is unchanged.
      */
-    internal fun commitFirstVisibleFrame(): Boolean = commitAction()
+    internal fun commitFirstVisibleFrame(
+        stepId: String? = null,
+        visibleAt: Double = nowEpochSecondsProvider(),
+    ): Boolean = commitAction(stepId, visibleAt)
+
+    internal fun onStepChanged(actionType: String, stepId: String) = navigationAction(actionType, stepId)
 
     /** Builds purchase attribution metadata, or `null` in preview mode. */
     @InternalAppActorScreensApi
-    internal fun screenContext(packageKey: String? = null): AppActorScreensScreenContext? {
+    internal fun screenContext(
+        packageKey: String? = null,
+        stepId: String? = null,
+    ): AppActorScreensScreenContext? {
         if (environment.equals("preview", ignoreCase = true)) return null
         return AppActorScreensScreenContext(
             placementId = placementKey,
@@ -146,6 +156,7 @@ internal class PreparedPresentation internal constructor(
             buildId = buildId,
             environment = environment.takeIf { it == "production" || it == "sandbox" },
             packageKey = packageKey?.trim()?.takeIf { it.isNotEmpty() },
+            stepId = stepId,
         )
     }
 
@@ -153,7 +164,7 @@ internal class PreparedPresentation internal constructor(
      * Ends the presentation and releases the single presentation lock. If called before
      * [commitFirstVisibleFrame], also releases any frequency reservation with zero exposure.
      */
-    internal fun dismiss(): Unit = dismissAction()
+    internal fun dismiss(reason: FlowDismissReason = FlowDismissReason.HOST_DISMISSED): Unit = dismissAction(reason)
 
     /**
      * Aborts an uncommitted presentation, releasing its frequency reservation and lock with

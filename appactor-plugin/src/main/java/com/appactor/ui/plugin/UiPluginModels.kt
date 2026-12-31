@@ -24,14 +24,6 @@ import java.time.OffsetDateTime
 import java.util.Base64
 import java.util.Date
 
-internal enum class UiPluginPermissionStatus {
-    GRANTED,
-    DENIED,
-    CANCELLED,
-    RESTRICTED,
-    UNAVAILABLE,
-}
-
 @Serializable
 internal data class UiPluginError(
     val code: Int,
@@ -102,7 +94,6 @@ internal object UiPluginModels {
 
     const val EVENT_SCREEN_EVENT: String = "screen_event"
     const val EVENT_SCREEN_ACTION_REQUESTED: String = "screen_action_requested"
-    const val EVENT_SCREEN_PERMISSION_REQUESTED: String = "screen_permission_requested"
     const val EVENT_SCREEN_URL_OPEN_REQUESTED: String = "screen_url_open_requested"
 
     val CAPABILITIES: List<String> = listOf(
@@ -110,7 +101,6 @@ internal object UiPluginModels {
         "preview_presentation",
         "preload_placement",
         "custom_actions",
-        "permission_requests",
         "external_url_handler",
         "offline_fallbacks",
         "screen_events",
@@ -129,8 +119,6 @@ internal object UiPluginModels {
         "register_screen_action",
         "unregister_screen_action",
         "complete_screen_action",
-        "set_permission_handler_enabled",
-        "complete_permission_request",
         "set_url_opener_enabled",
         "complete_url_open",
         "recover_presentation",
@@ -377,21 +365,15 @@ internal object UiPluginModels {
         else -> throw UiPluginDecodeException("Unsupported action status '$status'.")
     }
 
-    fun parsePermissionStatus(status: String): UiPluginPermissionStatus = when (status) {
-        "granted" -> UiPluginPermissionStatus.GRANTED
-        "denied" -> UiPluginPermissionStatus.DENIED
-        "cancelled" -> UiPluginPermissionStatus.CANCELLED
-        "restricted" -> UiPluginPermissionStatus.RESTRICTED
-        "unavailable" -> UiPluginPermissionStatus.UNAVAILABLE
-        else -> throw UiPluginDecodeException("Unsupported permission status '$status'.")
-    }
-
     fun encodeBridgeInfo(): JsonObject = buildJsonObject {
         put("contract_version", CONTRACT_VERSION)
         put("sdk_version", AppActor.sdkVersion)
         put("platform", PLATFORM)
         put("capabilities", JsonArray(CAPABILITIES.map(::JsonPrimitive)))
     }
+
+    private fun entitlementKeys(keys: Set<String>?): JsonElement =
+        keys?.let { JsonArray(it.sorted().map(::JsonPrimitive)) } ?: JsonNull
 
     fun encodeScreenEvent(presentationId: String, event: ScreenEvent): String {
         val payload = buildJsonObject {
@@ -401,48 +383,21 @@ internal object UiPluginModels {
                 ScreenEvent.Dismissed -> put("type", "dismissed")
                 is ScreenEvent.Purchase -> {
                     put("type", "purchase")
-                    put("package_key", JsonNull)
-                    put("transaction_id", JsonNull)
-                    when (val outcome = event.outcome) {
-                        is ScreenPurchaseOutcome.Success -> {
-                            put("outcome", "success")
-                            put("product_id", outcome.productId?.let(::JsonPrimitive) ?: JsonNull)
-                            put(
-                                "active_entitlement_keys",
-                                JsonArray(outcome.activeEntitlementKeys.sorted().map(::JsonPrimitive)),
-                            )
-                            put("code", JsonNull)
-                            put("message", JsonNull)
-                        }
-                        is ScreenPurchaseOutcome.Queued -> {
-                            put("outcome", "queued")
-                            put("product_id", outcome.productId?.let(::JsonPrimitive) ?: JsonNull)
-                            put("active_entitlement_keys", JsonNull)
-                            put("code", JsonNull)
-                            put("message", JsonNull)
-                        }
-                        ScreenPurchaseOutcome.Pending -> {
-                            put("outcome", "pending")
-                            put("product_id", JsonNull)
-                            put("active_entitlement_keys", JsonNull)
-                            put("code", JsonNull)
-                            put("message", JsonNull)
-                        }
-                        ScreenPurchaseOutcome.Cancelled -> {
-                            put("outcome", "cancelled")
-                            put("product_id", JsonNull)
-                            put("active_entitlement_keys", JsonNull)
-                            put("code", JsonNull)
-                            put("message", JsonNull)
-                        }
-                        is ScreenPurchaseOutcome.Failed -> {
-                            put("outcome", "failed")
-                            put("product_id", JsonNull)
-                            put("active_entitlement_keys", JsonNull)
-                            put("code", outcome.code?.let(::JsonPrimitive) ?: JsonNull)
-                            put("message", outcome.message)
-                        }
+                    val outcome = event.outcome
+                    val status = when (outcome) {
+                        is ScreenPurchaseOutcome.Success -> "success"
+                        is ScreenPurchaseOutcome.Queued -> "queued"
+                        is ScreenPurchaseOutcome.Pending -> "pending"
+                        is ScreenPurchaseOutcome.Cancelled -> "cancelled"
+                        is ScreenPurchaseOutcome.Failed -> "failed"
                     }
+                    put("outcome", status)
+                    put("package_key", outcome.packageKey)
+                    put("product_id", outcome.productId)
+                    put("transaction_id", outcome.transactionId)
+                    put("active_entitlement_keys", entitlementKeys(outcome.activeEntitlementKeys))
+                    put("code", outcome.code)
+                    put("message", outcome.message)
                 }
                 is ScreenEvent.Restore -> {
                     put("type", "restore")
@@ -450,16 +405,15 @@ internal object UiPluginModels {
                         is ScreenRestoreOutcome.Success -> {
                             put("outcome", "success")
                             put("active_entitlement_count", outcome.activeEntitlementKeys.size)
-                            put(
-                                "active_entitlement_keys",
-                                JsonArray(outcome.activeEntitlementKeys.sorted().map(::JsonPrimitive)),
-                            )
+                            put("active_entitlement_keys", entitlementKeys(outcome.activeEntitlementKeys))
+                            put("code", JsonNull)
                             put("message", JsonNull)
                         }
                         is ScreenRestoreOutcome.Failed -> {
                             put("outcome", "failed")
                             put("active_entitlement_count", JsonNull)
                             put("active_entitlement_keys", JsonNull)
+                            put("code", outcome.code)
                             put("message", outcome.message)
                         }
                     }
@@ -510,19 +464,6 @@ internal object UiPluginModels {
             put("screen_id", screenId?.let(::JsonPrimitive) ?: JsonNull)
             put("params", params)
             put("payload", payload?.let(::JsonPrimitive) ?: JsonNull)
-        }
-        return json.encodeToString(JsonObject.serializer(), body)
-    }
-
-    fun encodeScreenPermissionRequested(
-        callId: String,
-        permission: String,
-        screenId: String?,
-    ): String {
-        val body = buildJsonObject {
-            put("call_id", callId)
-            put("permission", permission)
-            put("screen_id", screenId?.let(::JsonPrimitive) ?: JsonNull)
         }
         return json.encodeToString(JsonObject.serializer(), body)
     }

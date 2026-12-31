@@ -78,19 +78,6 @@ internal data class ResolvedAutoNavigate(
 )
 
 @Serializable
-internal data class ResolvedScreenOnAppear(
-    internal val action: JsonObject = JsonObject(emptyMap()),
-    internal val delayMs: Double? = null,
-) {
-    internal val delayMsLong: Long
-        get() {
-            val raw = delayMs ?: return 0L
-            if (!raw.isFinite() || raw <= 0.0) return 0L
-            return raw.toLong()
-        }
-}
-
-@Serializable
 internal data class ResolvedScreen(
     internal val type: String = "Screen",
     internal val id: String,
@@ -101,7 +88,6 @@ internal data class ResolvedScreen(
     internal val body: ScreenNode? = null,
     internal val footer: ScreenNode? = null,
     internal val autoNavigate: ResolvedAutoNavigate? = null,
-    internal val onAppear: ResolvedScreenOnAppear? = null,
     internal val gates: List<JsonObject> = emptyList(),
 )
 

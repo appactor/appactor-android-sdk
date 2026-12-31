@@ -81,6 +81,17 @@ class AppActorPaymentProcessorTests {
         get() = ApplicationProvider.getApplicationContext()
 
     @Test
+    fun `purchase info uses only nonblank Play order IDs as transaction IDs`() {
+        val configuration = AppActorConfiguration(context, "pk_test_123")
+        val purchase = planlessMonthlyPurchase()
+        for (orderId in listOf(null, "", "  ", "GPA.123")) {
+            val info = purchase.copy(orderId = orderId).toPurchaseInfo(configuration)
+            assertEquals(if (orderId == "GPA.123") "GPA.123" else null, info.transactionId)
+            assertEquals(purchase.purchaseToken, info.originalTransactionId)
+        }
+    }
+
+    @Test
     fun `automatic sync and live redelivery leave another users recoverable receipt alone`() = runBlocking {
         val item = purchaseFlowReceipt("foreign", "user_a").copy(
             phase = com.appactor.android.storage.AppActorReceiptQueuePhase.DeadLettered,

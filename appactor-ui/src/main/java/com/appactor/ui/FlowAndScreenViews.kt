@@ -317,28 +317,6 @@ private fun ScreenView(
         }
     }
 
-    val onAppear = screen.onAppear
-    if (onAppear != null) {
-        val androidContext = LocalContext.current
-        val activity = remember(androidContext) { androidContext.findActivity() }
-        val generation = session.screenGeneration.get()
-        LaunchedEffect(screen.id, generation, isActiveForAutoNavigate) {
-            if (!isActiveForAutoNavigate || !session.shouldScheduleOnAppear(screen.id)) {
-                return@LaunchedEffect
-            }
-            val delayMs = onAppear.delayMsLong
-            if (delayMs > 0L) {
-                delay(delayMs)
-            }
-            session.handleOnAppearFired(
-                screenId = screen.id,
-                action = onAppear.action,
-                expectedGeneration = generation,
-                activity = activity,
-            )
-        }
-    }
-
     val body = screen.body
     val header = screen.header
     val footer = screen.footer

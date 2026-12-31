@@ -204,8 +204,6 @@ internal class UiPluginRouter(
                 "register_screen_action" -> handleRegisterScreenAction(params)
                 "unregister_screen_action" -> handleUnregisterScreenAction(params)
                 "complete_screen_action" -> handleCompleteScreenAction(params)
-                "set_permission_handler_enabled" -> handleSetPermissionHandlerEnabled(params)
-                "complete_permission_request" -> handleCompletePermissionRequest(params)
                 "set_url_opener_enabled" -> handleSetUrlOpenerEnabled(params)
                 "complete_url_open" -> handleCompleteUrlOpen(params)
                 "recover_presentation" -> handleRecoverPresentation(params)
@@ -459,23 +457,6 @@ internal class UiPluginRouter(
         return UiPluginResult.success(
             buildJsonObject {
                 put("accepted", accepted)
-            },
-        )
-    }
-
-    private fun handleSetPermissionHandlerEnabled(params: JsonObject): String {
-        UiPluginModels.requireBoolean(params, "enabled")
-        return UiPluginResult.successVoid()
-    }
-
-    private fun handleCompletePermissionRequest(params: JsonObject): String {
-        UiPluginModels.requireNonBlankString(params, "call_id")
-        UiPluginModels.parsePermissionStatus(
-            UiPluginModels.requireNonBlankString(params, "status"),
-        )
-        return UiPluginResult.success(
-            buildJsonObject {
-                put("accepted", false)
             },
         )
     }

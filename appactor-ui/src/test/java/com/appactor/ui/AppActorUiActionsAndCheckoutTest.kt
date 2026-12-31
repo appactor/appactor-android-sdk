@@ -34,6 +34,7 @@ import com.appactor.screens.NavigationAction
 import com.appactor.screens.PresentationCoordinator
 import com.appactor.screens.PreparedPresentation
 import com.appactor.screens.ResolvedFlowDecoder
+import com.appactor.screens.ResolvedScreen
 import com.appactor.screens.ScreenEnvironment
 import com.appactor.screens.ScreenOperationResult
 import com.appactor.screens.ScreenRepository
@@ -43,6 +44,7 @@ import com.appactor.screens.StoreWordForms
 import com.appactor.screens.StoreWords
 import com.google.crypto.tink.subtle.Ed25519Sign
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.asCoroutineDispatcher
@@ -50,6 +52,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -79,8 +82,10 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.file.Files
 import java.security.MessageDigest
+import java.time.Instant
 import java.time.LocalDate
 import java.util.Base64
+import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -126,7 +131,7 @@ class AppActorUiActionsAndCheckoutTest {
     }
 
     @Test
-    fun `custom action enforces 15s timeout suppresses late results and excludes oauth while requestPermission is no-op`() = runTest {
+    fun `custom action enforces 15s timeout suppresses late results and excludes oauth`() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val registry = ScreenActionRegistry()
         val seenContexts = mutableListOf<ScreenActionContext>()
@@ -185,6 +190,7 @@ class AppActorUiActionsAndCheckoutTest {
                 buildJsonObject {
                     put("type", "customAction")
                     put("name", "slow_noncancellable")
+                    put("screen", "s2")
                 },
                 sourceNodeId = "btn_slow",
             )
@@ -194,11 +200,13 @@ class AppActorUiActionsAndCheckoutTest {
         val slowResult = slowDeferred.await()
         assertEquals(ScreenActionDeliveryStatus.TIMED_OUT, slowResult.status)
         assertEquals(ScreenActionDeliveryStatus.TIMED_OUT, session.lastCustomActionStatus)
+        assertEquals(listOf("s1"), session.navigationState.stack)
 
         advanceTimeBy(2_000L)
         runCurrent()
         assertTrue(lateFinished.isCompleted)
         assertEquals(ScreenActionDeliveryStatus.TIMED_OUT, session.lastCustomActionStatus)
+        assertEquals(listOf("s1"), session.navigationState.stack)
         assertEquals(1, session.suppressedLateActionCount.get())
 
         // 3. Navigating away invalidates in-flight custom action results (no second transition).
@@ -207,6 +215,7 @@ class AppActorUiActionsAndCheckoutTest {
                 buildJsonObject {
                     put("type", "customAction")
                     put("name", "nav_away")
+                    put("screen", "s1")
                 },
                 sourceNodeId = "btn_nav_action",
             )
@@ -220,17 +229,7 @@ class AppActorUiActionsAndCheckoutTest {
         runCurrent()
         assertEquals(listOf("s1", "s2"), session.navigationState.stack)
 
-        // 4. Legacy requestPermission is a forward-compatible COMPLETED no-op.
-        val permResult = session.dispatchTapAction(
-            buildJsonObject {
-                put("type", "requestPermission")
-                put("permission", "notifications")
-            },
-            sourceNodeId = "btn_perm",
-        )
-        assertEquals(ScreenActionDeliveryStatus.COMPLETED, permResult.status)
-
-        // 5. External HTTPS / OAuth return (>15s) is excluded from timeout; non-HTTPS rejected immediately.
+        // 4. External HTTPS / OAuth return (>15s) is excluded from timeout; non-HTTPS rejected immediately.
         val badUrlResult = session.dispatchTapAction(
             buildJsonObject {
                 put("type", "openUrl")
@@ -252,7 +251,265 @@ class AppActorUiActionsAndCheckoutTest {
         advanceTimeBy(25_000L)
         runCurrent()
         assertEquals(ScreenActionDeliveryStatus.COMPLETED, oauthDeferred.await().status)
+    }
 
+    @Test
+    fun `only registered completed actions navigate to a screen or request a flow`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val outcomes = listOf(
+            ScreenCustomActionResult.Completed() to ScreenActionDeliveryStatus.COMPLETED,
+            ScreenCustomActionResult.Cancelled to ScreenActionDeliveryStatus.CANCELLED,
+            ScreenCustomActionResult.Denied to ScreenActionDeliveryStatus.DENIED,
+            ScreenCustomActionResult.Restricted to ScreenActionDeliveryStatus.RESTRICTED,
+            ScreenCustomActionResult.Failed("error") to ScreenActionDeliveryStatus.FAILED,
+            ScreenCustomActionResult.Unavailable to ScreenActionDeliveryStatus.UNAVAILABLE,
+            ScreenCustomActionResult.Ignored to ScreenActionDeliveryStatus.IGNORED,
+            null to ScreenActionDeliveryStatus.UNAVAILABLE,
+        )
+        for ((outcome, expected) in outcomes) {
+            for (target in listOf("screen", "flow")) {
+                val registry = ScreenActionRegistry()
+                if (outcome != null) registry.registerCustomAction("save") { outcome }
+                val events = mutableListOf<ScreenEvent>()
+                val session = ScreenPresentationSession.local(
+                    flow = twoScreenFlow(),
+                    actionRegistry = registry,
+                    mainDispatcher = dispatcher,
+                    onEvent = { events.add(it) },
+                )
+                val action = buildJsonObject {
+                    put("type", "customAction")
+                    put("name", "save")
+                    put(target, "s2")
+                }
+                val result = session.dispatchTapAction(action, sourceNodeId = "save")
+                val completed = outcome is ScreenCustomActionResult.Completed
+                val label = "$target / $outcome"
+                assertEquals(label, expected, result.status)
+                assertEquals(label, expected, session.lastCustomActionStatus)
+                assertEquals(label, if (completed && target == "screen") listOf("s1", "s2") else listOf("s1"), session.navigationState.stack)
+                assertEquals(label, completed && target == "flow", ScreenEvent.FlowRequested("s2") in events)
+                assertEquals(label, completed, events.any { it is ScreenEvent.CustomActionCompleted })
+            }
+        }
+    }
+
+    @Test
+    fun `customAction validates required fields and choices before invoking a handler with a target`() = runTest {
+        val flow = ResolvedFlowDecoder.decode(
+            """
+            {
+              "type": "Flow", "schemaVersion": "1.0", "compilerDigest": "gates", "minSdkVersion": "0.0.1",
+              "id": "form", "language": "en", "direction": "ltr", "entry": "s1",
+              "screens": [
+                { "type": "Screen", "id": "s1",
+                  "gates": [{ "kind": "choice", "name": "goal", "values": ["learn"], "minAnswers": 1 }],
+                  "body": { "type": "ScreenBody", "child": { "type": "Column", "children": [
+                    { "type": "TextField", "name": "email", "required": true },
+                    { "type": "ChoiceGroup", "name": "goal", "select": "one", "required": true,
+                      "children": [{ "type": "Choice", "value": "learn" }] }
+                  ] } }
+                },
+                { "type": "Screen", "id": "s2" }
+              ]
+            }
+            """.trimIndent(),
+        )
+        var calls = 0
+        val registry = ScreenActionRegistry()
+        registry.registerCustomAction("save") {
+            calls++
+            ScreenCustomActionResult.Completed()
+        }
+        val events = mutableListOf<ScreenEvent>()
+        val session = ScreenPresentationSession.local(
+            flow = flow,
+            actionRegistry = registry,
+            mainDispatcher = StandardTestDispatcher(testScheduler),
+            onEvent = { events.add(it) },
+        )
+        suspend fun save(target: String, waits: Boolean) = session.dispatchTapAction(
+            buildJsonObject {
+                put("type", "customAction")
+                put("name", "save")
+                put(target, "s2")
+            },
+            sourceNodeId = "save",
+            waits = waits,
+        ).status
+
+        assertEquals(ScreenActionDeliveryStatus.IGNORED, save("screen", waits = true))
+        assertEquals(setOf("email", "goal"), session.fieldErrors.keys)
+        session.setFieldValue("email", "user@example.com")
+        assertEquals(ScreenActionDeliveryStatus.IGNORED, save("flow", waits = false))
+        assertEquals(setOf("goal"), session.fieldErrors.keys)
+        assertEquals(0, calls)
+        assertTrue(events.isEmpty())
+        assertEquals(listOf("s1"), session.navigationState.stack)
+
+        session.setChoiceSelection("goal", listOf("learn"))
+        assertEquals(ScreenActionDeliveryStatus.COMPLETED, save("screen", waits = true))
+        assertEquals(1, calls)
+        assertEquals(listOf("s1", "s2"), session.navigationState.stack)
+    }
+
+    private fun customActionForm() = ResolvedFlowDecoder.decode(
+        """
+        {
+          "type": "Flow", "schemaVersion": "1.0", "compilerDigest": "custom-gate", "minSdkVersion": "0.0.1",
+          "id": "form", "language": "en", "direction": "ltr", "entry": "s1",
+          "screens": [
+            { "type": "Screen", "id": "s1", "body": { "type": "ScreenBody",
+              "child": { "type": "Column", "children": [
+                { "type": "TextField", "name": "email", "required": true },
+                { "type": "Button", "waits": false, "accessibilityLabel": "Continue",
+                  "onTap": { "type": "customAction", "name": "save", "screen": "s2" } }
+              ] }
+            } },
+            { "type": "Screen", "id": "s2" }
+          ]
+        }
+        """.trimIndent(),
+    )
+
+    @Test
+    fun `customAction without a target runs with an empty required field`() = runTest {
+        val registry = ScreenActionRegistry()
+        registry.registerCustomAction("save") { ScreenCustomActionResult.Completed("saved") }
+        val session = ScreenPresentationSession.local(
+            flow = customActionForm(),
+            actionRegistry = registry,
+            mainDispatcher = StandardTestDispatcher(testScheduler),
+        )
+        val result = session.dispatchTapAction(
+            buildJsonObject {
+                put("type", "customAction")
+                put("name", "save")
+            },
+            sourceNodeId = "save",
+            waits = false,
+        )
+        assertEquals(ScreenActionDeliveryStatus.COMPLETED, result.status)
+        assertEquals("saved", result.value)
+        assertTrue(session.fieldErrors.isEmpty())
+    }
+
+    @Test
+    fun `customAction button with a screen exposes the required input gate even when waits is false`() {
+        val session = ScreenPresentationSession.local(flow = customActionForm())
+        session.setLifecycleState(visible = true, backgrounded = false, covered = false)
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        try {
+            controller.get().setContent { FlowView(session = session) }
+            fun gateDescription(): String? {
+                measureAndLayout(controller)
+                val root = findRootForTest(controller.get().window.decorView)!!
+                return collectSemanticsNodes(root.semanticsOwner.unmergedRootSemanticsNode)
+                    .single { it.config.getOrNull(SemanticsProperties.ContentDescription) == listOf("Continue") }
+                    .config.getOrNull(SemanticsProperties.StateDescription)
+            }
+            assertEquals("Complete required inputs to continue", gateDescription())
+            session.setFieldValue("email", "user@example.com")
+            assertNull(gateDescription())
+        } finally {
+            session.dismiss()
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    fun `legacy action aliases and fallback router cannot complete a custom action`() = runTest {
+        val registry = ScreenActionRegistry()
+        var calls = 0
+        registry.registerCustomAction("save") {
+            calls++
+            ScreenCustomActionResult.Completed()
+        }
+        val session = ScreenPresentationSession.local(
+            flow = twoScreenFlow(),
+            mainDispatcher = StandardTestDispatcher(testScheduler),
+            actionRegistry = registry,
+            actionRouter = { _, _ -> calls++ },
+        )
+        suspend fun tap(type: String, key: String, name: String) = session.dispatchTapAction(
+            buildJsonObject {
+                put("type", type)
+                put(key, name)
+                put("screen", "s2")
+            },
+            sourceNodeId = "save",
+        ).status
+
+        assertEquals(ScreenActionDeliveryStatus.IGNORED, tap("action", "name", "save"))
+        assertEquals(ScreenActionDeliveryStatus.IGNORED, tap("customAction", "action", "save"))
+        assertEquals(ScreenActionDeliveryStatus.UNAVAILABLE, tap("customAction", "name", "missing"))
+        assertEquals(0, calls)
+        assertEquals(listOf("s1"), session.navigationState.stack)
+    }
+
+    @Test
+    fun `customAction waits for completion and dismissal suppresses navigation`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val registry = ScreenActionRegistry()
+        val customGate = CompletableDeferred<Unit>()
+        val dismissGate = CompletableDeferred<Unit>()
+
+        registry.registerCustomAction("save") {
+            customGate.await()
+            ScreenCustomActionResult.Completed("ok")
+        }
+        registry.registerCustomAction("slow_dismiss") {
+            dismissGate.await()
+            ScreenCustomActionResult.Completed("ok")
+        }
+
+        val saveSession = ScreenPresentationSession.local(
+            flow = twoScreenFlow(),
+            actionRegistry = registry,
+            mainDispatcher = dispatcher,
+            actionDispatcher = dispatcher,
+        )
+        val saveDeferred = async {
+            saveSession.dispatchTapAction(
+                buildJsonObject {
+                    put("type", "customAction")
+                    put("name", "save")
+                    put("screen", "s2")
+                    put("stack", "replace")
+                },
+                sourceNodeId = "btn_save",
+            )
+        }
+        runCurrent()
+        assertEquals(listOf("s1"), saveSession.navigationState.stack)
+        customGate.complete(Unit)
+        runCurrent()
+        assertEquals(ScreenActionDeliveryStatus.COMPLETED, saveDeferred.await().status)
+        assertEquals(listOf("s2"), saveSession.navigationState.stack)
+
+        val dismissSession = ScreenPresentationSession.local(
+            flow = twoScreenFlow(),
+            actionRegistry = registry,
+            mainDispatcher = dispatcher,
+            actionDispatcher = dispatcher,
+        )
+        val dismissDeferred = async {
+            dismissSession.dispatchTapAction(
+                buildJsonObject {
+                    put("type", "customAction")
+                    put("name", "slow_dismiss")
+                    put("screen", "s2")
+                },
+                sourceNodeId = "btn_dismiss_stale",
+            )
+        }
+        runCurrent()
+        dismissSession.dismiss()
+        dismissGate.complete(Unit)
+        runCurrent()
+        assertEquals(ScreenActionDeliveryStatus.STALE_SUPPRESSED, dismissDeferred.await().status)
+        assertTrue(dismissSession.isDismissed)
+        assertEquals(listOf("s1"), dismissSession.navigationState.stack)
     }
 
     @Test
@@ -353,7 +610,7 @@ class AppActorUiActionsAndCheckoutTest {
                 screenContext: AppActorScreensScreenContext?,
             ): ScreenPurchaseOutcome {
                 purchaseCalls.add(expectedPricingPhases)
-                return ScreenPurchaseOutcome.Success(setOf("pro"), "pro_annual")
+                return ScreenPurchaseOutcome.Success("annual", "pro_annual", "GPA.1", setOf("pro"))
             }
 
             override suspend fun restore(): ScreenRestoreOutcome = ScreenRestoreOutcome.Success(setOf("pro"))
@@ -378,7 +635,9 @@ class AppActorUiActionsAndCheckoutTest {
         assertEquals(1, purchaseCalls.size)
 
         // Price change on SAME lookupKey blocks launch until confirmed.
-        nextRefreshed = resolvedPkg("annual", listOf(trialPhase, higherPhase))
+        nextRefreshed = resolvedPkg("annual", listOf(trialPhase, higherPhase)).copy(
+            appActorPackage = AppActorPackage(id = "pkg", store = AppActorStore.PlayStore, productId = "pro_annual"),
+        )
         session.dispatchTapAction(
             buildJsonObject { put("type", "purchase"); put("package", "annual") },
             sourceNodeId = "buy",
@@ -389,7 +648,7 @@ class AppActorUiActionsAndCheckoutTest {
         // Declining cancels checkout without launching Billing.
         session.dismissPendingPurchase()
         assertNull(session.pendingPriceConfirmation)
-        assertEquals(ScreenPurchaseOutcome.Cancelled, session.lastPurchaseOutcome)
+        assertEquals(ScreenPurchaseOutcome.Cancelled("annual", "pro_annual"), session.lastPurchaseOutcome)
         assertEquals(1, purchaseCalls.size)
 
         // Currency change on SAME lookupKey also blocks.
@@ -457,40 +716,79 @@ class AppActorUiActionsAndCheckoutTest {
     }
 
     @Test
-    fun `purchase outcomes stay strictly distinct and never collapse queued or pending`() = runTest {
-        val dispatcher = StandardTestDispatcher(testScheduler)
-        val sampleInfo = AppActorCustomerInfo(
+    fun `checkout maps only the Play order ID and preserves queued customer info`() {
+        fun map(result: AppActorPurchaseResult) =
+            LiveAppActorCheckoutGateway.mapPurchaseResult(result, packageKey = "annual", fallbackProductId = "fallback")
+
+        val info = AppActorCustomerInfo(
             entitlements = mapOf("pro" to AppActorEntitlementInfo(identifier = "pro", isActive = true)),
         )
-        val samplePurchase = AppActorPurchaseInfo(
+        val purchase = AppActorPurchaseInfo(
             store = AppActorStore.PlayStore,
             productId = "pro_annual",
             transactionId = "GPA.1",
+            originalTransactionId = "purchase-token",
         )
+        val noOrder = purchase.copy(transactionId = null)
+        assertEquals(
+            ScreenPurchaseOutcome.Success("annual", "pro_annual", "GPA.1", setOf("pro")),
+            map(AppActorPurchaseResult.Success(info, purchase)),
+        )
+        assertEquals(
+            ScreenPurchaseOutcome.Success("annual", "pro_annual", null, emptySet()),
+            map(AppActorPurchaseResult.Success(AppActorCustomerInfo.empty, noOrder)),
+        )
+        assertEquals(
+            ScreenPurchaseOutcome.Queued("annual", "pro_annual", "GPA.1", setOf("pro")),
+            map(AppActorPurchaseResult.Queued(info, purchase)),
+        )
+        assertEquals(
+            ScreenPurchaseOutcome.Queued("annual", "pro_annual", null, emptySet()),
+            map(AppActorPurchaseResult.Queued(AppActorCustomerInfo.empty, noOrder)),
+        )
+        assertEquals(ScreenPurchaseOutcome.Queued("annual", "fallback"), map(AppActorPurchaseResult.Queued()))
+        assertEquals(ScreenPurchaseOutcome.Pending("annual", "fallback"), map(AppActorPurchaseResult.Pending))
+        assertEquals(ScreenPurchaseOutcome.Cancelled("annual", "fallback"), map(AppActorPurchaseResult.Cancelled))
+    }
 
-        val mappedSuccess = LiveAppActorCheckoutGateway.mapPurchaseResult(
-            AppActorPurchaseResult.Success(sampleInfo, samplePurchase),
-            fallbackProductId = "fallback",
+    @Test
+    fun `checkout prefers the Play SKU when purchase info is missing`() = runTest {
+        val base = resolvedPkg("annual", listOf(AppActorPricingPhase("P1Y", "$49.99", 49_990_000L, "USD")))
+        val product = AppActorPackage(
+            id = "pkg",
+            store = AppActorStore.PlayStore,
+            productId = "logical_annual",
+            storeProductId = "pro_annual",
         )
-        val mappedQueued = LiveAppActorCheckoutGateway.mapPurchaseResult(
-            AppActorPurchaseResult.Queued(sampleInfo, samplePurchase),
-            fallbackProductId = "fallback",
-        )
-        val mappedPending = LiveAppActorCheckoutGateway.mapPurchaseResult(
-            AppActorPurchaseResult.Pending,
-            fallbackProductId = "fallback",
-        )
-        val mappedCancelled = LiveAppActorCheckoutGateway.mapPurchaseResult(
-            AppActorPurchaseResult.Cancelled,
-            fallbackProductId = "fallback",
-        )
+        val pkg = base.copy(appActorPackage = product, terms = base.terms.copy(storeProductId = "terms_sku"))
+        fun map(result: AppActorPurchaseResult) =
+            LiveAppActorCheckoutGateway.mapPurchaseResult(result, pkg.lookupKey, pkg.productId)
 
-        assertTrue(mappedSuccess is ScreenPurchaseOutcome.Success)
-        assertTrue(mappedQueued is ScreenPurchaseOutcome.Queued)
-        assertTrue(mappedPending is ScreenPurchaseOutcome.Pending)
-        assertTrue(mappedCancelled is ScreenPurchaseOutcome.Cancelled)
+        assertEquals(ScreenPurchaseOutcome.Queued("annual", "pro_annual"), map(AppActorPurchaseResult.Queued()))
+        assertEquals(ScreenPurchaseOutcome.Pending("annual", "pro_annual"), map(AppActorPurchaseResult.Pending))
+        assertEquals(ScreenPurchaseOutcome.Cancelled("annual", "pro_annual"), map(AppActorPurchaseResult.Cancelled))
 
-        var nextOutcome: ScreenPurchaseOutcome = ScreenPurchaseOutcome.Queued("pro_annual")
+        val noSku = product.copy(storeProductId = " ")
+        assertEquals("logical_annual", pkg.copy(appActorPackage = noSku).productId)
+        assertEquals("terms_sku", pkg.copy(appActorPackage = noSku.copy(productId = " ")).productId)
+        assertEquals("terms_sku", pkg.copy(appActorPackage = null).productId)
+
+        val failed = LiveAppActorCheckoutGateway.purchase(null, pkg, emptyList(), null)
+        assertEquals("annual", failed.packageKey)
+        assertEquals("pro_annual", failed.productId)
+        assertTrue(failed is ScreenPurchaseOutcome.Failed)
+        val error = AppActorError.Network("offline")
+        assertEquals(
+            ScreenPurchaseOutcome.Failed("annual", "pro_annual", "offline", "NETWORK"),
+            pkg.purchaseFailure(error.message, error),
+        )
+        assertEquals(ScreenRestoreOutcome.Failed("offline", "NETWORK"), error.toRestoreFailure())
+    }
+
+    @Test
+    fun `purchase outcomes stay strictly distinct and never collapse queued or pending`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        var nextOutcome: ScreenPurchaseOutcome = ScreenPurchaseOutcome.Queued("annual", "pro_annual")
         val pkg = resolvedPkg(
             "annual",
             listOf(
@@ -528,11 +826,11 @@ class AppActorUiActionsAndCheckoutTest {
         session.recordDisplayedPackageTerms(null, "annual", pkg.terms)
 
         listOf(
-            ScreenPurchaseOutcome.Success(setOf("pro"), "pro_annual"),
-            ScreenPurchaseOutcome.Queued("pro_annual"),
-            ScreenPurchaseOutcome.Pending,
-            ScreenPurchaseOutcome.Cancelled,
-            ScreenPurchaseOutcome.Failed("Network down", "NetworkError"),
+            ScreenPurchaseOutcome.Success("annual", "pro_annual", "GPA.1", setOf("pro")),
+            ScreenPurchaseOutcome.Queued("annual", "pro_annual"),
+            ScreenPurchaseOutcome.Pending("annual", "pro_annual"),
+            ScreenPurchaseOutcome.Cancelled("annual", "pro_annual"),
+            ScreenPurchaseOutcome.Failed("annual", "pro_annual", "Network down", "NETWORK"),
         ).forEach { expected ->
             nextOutcome = expected
             session.dispatchTapAction(
@@ -554,7 +852,7 @@ class AppActorUiActionsAndCheckoutTest {
             recurrenceMode = AppActorRecurrenceMode.InfiniteRecurring,
         )
         val refreshedPkg = resolvedPkg("annual", listOf(recurring))
-        var purchaseOutcome: ScreenPurchaseOutcome = ScreenPurchaseOutcome.Queued("pro_annual")
+        var purchaseOutcome: ScreenPurchaseOutcome = ScreenPurchaseOutcome.Queued("annual", "pro_annual")
         var purchaseCalls = 0
         val gateway = object : ScreenCheckoutGateway {
             override suspend fun fetchOfferings(
@@ -633,14 +931,14 @@ class AppActorUiActionsAndCheckoutTest {
         // Queued and Pending purchase outcomes use explicit non-success delivery statuses.
         session.seedResolvedPackages(null, mapOf("annual" to refreshedPkg))
         session.recordDisplayedPackageTerms(null, "annual", refreshedPkg.terms)
-        purchaseOutcome = ScreenPurchaseOutcome.Queued("pro_annual")
+        purchaseOutcome = ScreenPurchaseOutcome.Queued("annual", "pro_annual")
         val queuedResult = session.dispatchTapAction(
             buildJsonObject { put("type", "purchase"); put("package", "annual") },
             sourceNodeId = "buy",
         )
         assertEquals(ScreenActionDeliveryStatus.QUEUED, queuedResult.status)
 
-        purchaseOutcome = ScreenPurchaseOutcome.Pending
+        purchaseOutcome = ScreenPurchaseOutcome.Pending("annual", "pro_annual")
         val pendingResult = session.dispatchTapAction(
             buildJsonObject { put("type", "purchase"); put("package", "annual") },
             sourceNodeId = "buy",
@@ -742,7 +1040,7 @@ class AppActorUiActionsAndCheckoutTest {
                 screenContext: AppActorScreensScreenContext?,
             ): ScreenPurchaseOutcome {
                 purchasedProducts.add(resolved.offeringKey to resolved.lookupKey)
-                return ScreenPurchaseOutcome.Success(setOf("pro"), resolved.offeringKey ?: "current")
+                return ScreenPurchaseOutcome.Success(resolved.lookupKey, resolved.offeringKey ?: "current", activeEntitlementKeys = setOf("pro"))
             }
 
             override suspend fun restore(): ScreenRestoreOutcome = ScreenRestoreOutcome.Success()
@@ -861,7 +1159,7 @@ class AppActorUiActionsAndCheckoutTest {
                 screenContext: AppActorScreensScreenContext?,
             ): ScreenPurchaseOutcome {
                 bought.add(resolved.lookupKey)
-                return ScreenPurchaseOutcome.Success()
+                return ScreenPurchaseOutcome.Success(resolved.lookupKey, resolved.productId)
             }
 
             override suspend fun restore(): ScreenRestoreOutcome = ScreenRestoreOutcome.Success()
@@ -1083,7 +1381,7 @@ class AppActorUiActionsAndCheckoutTest {
                 screenContext: AppActorScreensScreenContext?,
             ): ScreenPurchaseOutcome {
                 capturedActivity = activity
-                return ScreenPurchaseOutcome.Success(setOf("pro"), "pro_annual")
+                return ScreenPurchaseOutcome.Success("annual", "pro_annual", "GPA.1", setOf("pro"))
             }
 
             override suspend fun restore(): ScreenRestoreOutcome = ScreenRestoreOutcome.Success()
@@ -1152,7 +1450,7 @@ class AppActorUiActionsAndCheckoutTest {
                 resolved: ResolvedCheckoutPackage,
                 expectedPricingPhases: List<AppActorPricingPhase>,
                 screenContext: AppActorScreensScreenContext?,
-            ): ScreenPurchaseOutcome = ScreenPurchaseOutcome.Cancelled
+            ): ScreenPurchaseOutcome = ScreenPurchaseOutcome.Cancelled(resolved.lookupKey, resolved.productId)
 
             override suspend fun restore(): ScreenRestoreOutcome = ScreenRestoreOutcome.Success()
         }
@@ -1306,9 +1604,9 @@ class AppActorUiActionsAndCheckoutTest {
         assertTrue(session.isStoreBusy)
 
         // Complete purchase after rotation completes.
-        releasePurchase.complete(ScreenPurchaseOutcome.Success(setOf("pro"), "pro_annual"))
+        releasePurchase.complete(ScreenPurchaseOutcome.Success("annual", "pro_annual", "GPA.1", setOf("pro")))
         runCurrent()
-        assertEquals(ScreenPurchaseOutcome.Success(setOf("pro"), "pro_annual"), session.lastPurchaseOutcome)
+        assertEquals(ScreenPurchaseOutcome.Success("annual", "pro_annual", "GPA.1", setOf("pro")), session.lastPurchaseOutcome)
         assertFalse(session.isStoreBusy)
 
         // Terminal dismiss() cancels a newly started checkout coroutine.
@@ -1357,27 +1655,8 @@ class AppActorUiActionsAndCheckoutTest {
     }
 
     @Test
-    fun `legacy requestPermission is a no-op without calling router and haptic button fires strictly once`() = runTest {
+    fun `haptic button fires strictly once`() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
-        val routerCalled = AtomicInteger(0)
-        val router = ScreenActionRouter { _, _ -> routerCalled.incrementAndGet() }
-        val session = ScreenPresentationSession.local(
-            flow = twoScreenFlow(),
-            actionRouter = router,
-            mainDispatcher = dispatcher,
-            actionDispatcher = dispatcher,
-        )
-        val permResult = session.dispatchTapAction(
-            buildJsonObject {
-                put("type", "requestPermission")
-                put("permission", "notifications")
-            },
-            sourceNodeId = "btn_perm",
-        )
-        assertEquals(0, routerCalled.get())
-        assertEquals(ScreenActionDeliveryStatus.COMPLETED, permResult.status)
-
-        // Single haptic emission on type: "haptic" buttons.
         val hapticFlow = ResolvedFlowDecoder.decode(
             """
             {
@@ -1437,6 +1716,133 @@ class AppActorUiActionsAndCheckoutTest {
         }
     }
 
+    private fun pausedQueue() = ScreenTelemetryQueue(
+        noBackupFilesDir = tempDir,
+        apiKey = apiKey,
+        baseUrl = server.url("/").toString(),
+        environment = ScreenEnvironment.PRODUCTION,
+        scope = TestScope(StandardTestDispatcher()),
+    )
+
+    private suspend fun funnelSession(
+        queue: ScreenTelemetryQueue,
+        gateway: ScreenCheckoutGateway? = null,
+        clock: () -> Double = { AppActorScreensSpi.calibratedNowSeconds() },
+    ): ScreenPresentationSession {
+        val prepared = prepareSignedPresentation(ScreenEnvironment.PRODUCTION, queue, clock)
+        val flow = twoScreenFlow()
+        return ScreenPresentationSession(
+            presentationId = prepared.presentationId,
+            flow = flow.copy(screens = flow.screens + ResolvedScreen(id = "s3") +
+                ResolvedScreen(id = "sheet", presentation = "bottomSheet")),
+            prepared = prepared,
+            ownerApiKey = apiKey,
+            checkoutGateway = gateway,
+            impressionDispatcher = Dispatchers.Unconfined,
+            mainDispatcher = Dispatchers.Unconfined,
+            dismissOnPurchase = false,
+        )
+    }
+
+    private fun ScreenPresentationSession.showFrame() {
+        setLifecycleState(visible = true, backgrounded = false, covered = false)
+        onContentRendered()
+        assertTrue(hasCommittedImpression)
+    }
+
+    @Test
+    fun `forward back and close preserve visits and attribution across UTC midnight`() = runBlocking {
+        val queue = pausedQueue()
+        var now = Instant.parse("2026-12-30T23:59:59Z").epochSecond.toDouble()
+        val session = funnelSession(queue) { now }
+        session.showFrame()
+        now += 2
+        session.showFrame()
+        session.applyNavigationAction(NavigationAction("navigate", "s2"))
+        session.applyNavigationAction(NavigationAction("back"))
+        session.applyNavigationAction(NavigationAction("navigate", "s3"))
+        session.applyNavigationAction(NavigationAction("close"))
+        session.dismiss()
+        queue.close()
+
+        val events = queue.events
+        assertEquals(
+            listOf("screen_shown", "step_viewed", "step_completed", "step_viewed", "step_viewed",
+                "step_completed", "step_viewed", "flow_dismissed"),
+            events.map { it.eventType },
+        )
+        assertEquals(listOf(null, "s1", "s1", "s2", "s1", "s1", "s3", "s3"), events.map { it.stepId })
+        assertEquals(events[1].visitId, events[2].visitId)
+        assertEquals(events[4].visitId, events[5].visitId)
+        val views = events.filter { it.eventType == "step_viewed" }
+        assertEquals(4, views.map { UUID.fromString(it.visitId) }.distinct().size)
+        assertTrue(events.all { it.presentationId == session.presentationId && it.screenId == "paywall_home" })
+        assertTrue(events.all { it.presentationDay == "2026-12-30" })
+        assertEquals("2026-12-31T00:00:01Z", events.last().occurredAt)
+        assertEquals("user_dismissed", events.last().dismissReason)
+    }
+
+    @Test
+    fun `dismissing a sheet restores the base visit without a new view`() = runBlocking {
+        val queue = pausedQueue()
+        val session = funnelSession(queue)
+        session.showFrame()
+        session.applyNavigationAction(NavigationAction("openSheet", "sheet"))
+        session.dismissSheet()
+        session.applyNavigationAction(NavigationAction("navigate", "s2", stack = "replace"))
+        session.dismiss()
+        queue.close()
+        val events = queue.events
+        assertEquals(listOf("s1", "sheet", "s2"), events.filter { it.eventType == "step_viewed" }.map { it.stepId })
+        assertEquals(events[1].visitId, events.last { it.eventType == "step_completed" }.visitId)
+        assertEquals("host_dismissed", events.last().dismissReason)
+        assertEquals("s2", events.last().stepId)
+    }
+
+    @Test
+    fun `back from a sheet restores the original base visit without a second view`() = runBlocking {
+        val queue = pausedQueue()
+        val session = funnelSession(queue)
+        session.showFrame()
+        session.applyNavigationAction(NavigationAction("openSheet", "sheet"))
+        session.applyNavigationAction(NavigationAction("back"))
+        session.applyNavigationAction(NavigationAction("navigate", "s2"))
+        session.dismiss()
+        queue.close()
+
+        val events = queue.events
+        val views = events.filter { it.eventType == "step_viewed" }
+        assertEquals(listOf("s1", "sheet", "s2"), views.map { it.stepId })
+        val originalVisitId = requireNotNull(views.first().visitId)
+        val baseCompletions = events.filter { it.eventType == "step_completed" && it.stepId == "s1" }
+        assertEquals(listOf(originalVisitId, originalVisitId), baseCompletions.map { it.visitId })
+    }
+
+    @Test
+    fun `cancel before first frame emits no funnel events`() = runBlocking {
+        val queue = pausedQueue()
+        val session = funnelSession(queue)
+        session.cancelIfUnexposed()
+        session.dismiss()
+        queue.close()
+        assertEquals(0, queue.queuedCount())
+    }
+
+    @Test
+    fun `wrapper dismissal remembers an entitled restore`() = runBlocking {
+        val queue = pausedQueue()
+        val gateway = object : ScreenCheckoutGateway by LiveAppActorCheckoutGateway {
+            override suspend fun restore() = ScreenRestoreOutcome.Success(setOf("pro"))
+        }
+        val session = funnelSession(queue, gateway)
+        session.showFrame()
+        session.handleRestoreTap("restore")
+        assertFalse(session.isDismissed)
+        session.dismiss()
+        queue.close()
+        assertEquals("restored", queue.events.last().dismissReason)
+    }
+
     @Test
     fun `screenContext preserved on live purchase stripped on preview and restore delegates`() = runBlocking {
         val capturedContexts = mutableListOf<AppActorScreensScreenContext?>()
@@ -1466,7 +1872,7 @@ class AppActorUiActionsAndCheckoutTest {
                 screenContext: AppActorScreensScreenContext?,
             ): ScreenPurchaseOutcome {
                 capturedContexts.add(screenContext)
-                return ScreenPurchaseOutcome.Success(setOf("pro"), "pro_annual")
+                return ScreenPurchaseOutcome.Success("annual", "pro_annual", "GPA.1", setOf("pro"))
             }
 
             override suspend fun restore(): ScreenRestoreOutcome {
@@ -1475,23 +1881,29 @@ class AppActorUiActionsAndCheckoutTest {
             }
         }
 
-        val livePrepared = prepareSignedPresentation(ScreenEnvironment.PRODUCTION)
+        val queue = pausedQueue()
+        val livePrepared = prepareSignedPresentation(ScreenEnvironment.PRODUCTION, queue)
         val liveSession = ScreenPresentationSession(
             presentationId = livePrepared.presentationId,
             flow = twoScreenFlow(),
             prepared = livePrepared,
             ownerApiKey = apiKey,
             checkoutGateway = gateway,
+            impressionDispatcher = Dispatchers.Unconfined,
             mainDispatcher = kotlinx.coroutines.Dispatchers.Unconfined,
             actionDispatcher = kotlinx.coroutines.Dispatchers.Unconfined,
             dismissOnPurchase = false,
         )
+        liveSession.showFrame()
+        liveSession.applyNavigationAction(NavigationAction("navigate", "s2"))
         liveSession.seedResolvedPackages(null, mapOf("annual_trial" to pkg))
         liveSession.recordDisplayedPackageTerms(null, "annual_trial", pkg.terms)
         liveSession.dispatchTapAction(
             buildJsonObject { put("type", "purchase"); put("package", "annual_trial") },
             sourceNodeId = "buy",
         )
+        assertFalse(liveSession.isDismissed)
+        liveSession.applyNavigationAction(NavigationAction("back"))
         val ctx = capturedContexts.last()
         assertNotNull(ctx)
         assertEquals("paywall", ctx!!.placementId)
@@ -1504,12 +1916,16 @@ class AppActorUiActionsAndCheckoutTest {
         assertEquals(buildId, ctx.buildId)
         assertEquals("production", ctx.environment)
         assertEquals("annual_trial", ctx.packageKey)
+        assertEquals("s2", ctx.stepId)
 
         // Restore calls restorePurchases() gateway exactly once.
         liveSession.dispatchTapAction(buildJsonObject { put("type", "restore") }, sourceNodeId = "restore")
         assertEquals(1, restoreCalls.get())
         assertEquals(ScreenRestoreOutcome.Success(setOf("pro")), liveSession.lastRestoreOutcome)
         liveSession.dismiss()
+        queue.close()
+        assertEquals("purchased", queue.events.last().dismissReason)
+        assertEquals("s1", queue.events.last().stepId)
 
         // Local preview session strips context cleanly to null (and ScreenTelemetryQueueTest verifies
         // PreparedPresentation(preview).screenContext() == null since preview manifests are blocked).
@@ -1614,6 +2030,8 @@ class AppActorUiActionsAndCheckoutTest {
 
     private suspend fun prepareSignedPresentation(
         environment: ScreenEnvironment,
+        queue: ScreenTelemetryQueue? = null,
+        clock: () -> Double = { AppActorScreensSpi.calibratedNowSeconds() },
         onShown: () -> Unit = {},
     ): PreparedPresentation {
         val envName = if (environment == ScreenEnvironment.PREVIEW) "preview" else "production"
@@ -1670,7 +2088,7 @@ class AppActorUiActionsAndCheckoutTest {
             allowInsecureLocalhost = true,
             operationEpochProvider = { 1L },
         )
-        val telemetryQueue = ScreenTelemetryQueue(
+        val telemetryQueue = queue ?: ScreenTelemetryQueue(
             noBackupFilesDir = envDir,
             apiKey = apiKey,
             baseUrl = baseUrl,
@@ -1696,6 +2114,7 @@ class AppActorUiActionsAndCheckoutTest {
             screenRepository = repository,
             runtimeSnapshotProvider = { snap },
             operationEpochProvider = { 1L },
+            nowEpochSecondsProvider = clock,
             onScreenShown = { onShown() },
             telemetryQueue = telemetryQueue,
         )
@@ -1947,7 +2366,7 @@ class AppActorUiActionsAndCheckoutTest {
                 screenContext: AppActorScreensScreenContext?,
             ): ScreenPurchaseOutcome {
                 purchaseCalls += 1
-                return ScreenPurchaseOutcome.Success(setOf("pro"), "pro_annual")
+                return ScreenPurchaseOutcome.Success("annual", "pro_annual", "GPA.1", setOf("pro"))
             }
 
             override suspend fun restore(): ScreenRestoreOutcome = ScreenRestoreOutcome.Success()
@@ -2055,7 +2474,7 @@ class AppActorUiActionsAndCheckoutTest {
                 screenContext: AppActorScreensScreenContext?,
             ): ScreenPurchaseOutcome {
                 bought.add(resolved.lookupKey)
-                return ScreenPurchaseOutcome.Success(setOf("pro"), resolved.lookupKey)
+                return ScreenPurchaseOutcome.Success(resolved.lookupKey, resolved.productId, activeEntitlementKeys = setOf("pro"))
             }
 
             override suspend fun restore(): ScreenRestoreOutcome = ScreenRestoreOutcome.Success()
@@ -2317,7 +2736,7 @@ class AppActorUiActionsAndCheckoutTest {
         assertEquals("tab_a", session.activeTab("plans"))
         assertEquals("annual", session.selectedPackageKey)
 
-        releasePurchase.complete(ScreenPurchaseOutcome.Success(setOf("pro"), "pro_annual"))
+        releasePurchase.complete(ScreenPurchaseOutcome.Success("annual", "pro_annual", "GPA.1", setOf("pro")))
         job.await()
         assertFalse(session.isStoreBusy)
 
@@ -2455,7 +2874,7 @@ class AppActorUiActionsAndCheckoutTest {
                 resolved: ResolvedCheckoutPackage,
                 expectedPricingPhases: List<AppActorPricingPhase>,
                 screenContext: AppActorScreensScreenContext?,
-            ): ScreenPurchaseOutcome = ScreenPurchaseOutcome.Cancelled
+            ): ScreenPurchaseOutcome = ScreenPurchaseOutcome.Cancelled(resolved.lookupKey, resolved.productId)
 
             override suspend fun restore(): ScreenRestoreOutcome = ScreenRestoreOutcome.Success(emptySet())
         }
@@ -2515,7 +2934,7 @@ class AppActorUiActionsAndCheckoutTest {
                 screenContext: AppActorScreensScreenContext?,
             ): ScreenPurchaseOutcome {
                 purchaseCalls += 1
-                return ScreenPurchaseOutcome.Cancelled
+                return ScreenPurchaseOutcome.Cancelled(resolved.lookupKey, resolved.productId)
             }
 
             override suspend fun restore(): ScreenRestoreOutcome = ScreenRestoreOutcome.Success(emptySet())
@@ -2773,7 +3192,7 @@ class AppActorUiActionsAndCheckoutTest {
                     resolved: ResolvedCheckoutPackage,
                     expectedPricingPhases: List<AppActorPricingPhase>,
                     screenContext: AppActorScreensScreenContext?,
-                ): ScreenPurchaseOutcome = ScreenPurchaseOutcome.Cancelled
+                ): ScreenPurchaseOutcome = ScreenPurchaseOutcome.Cancelled(resolved.lookupKey, resolved.productId)
 
                 override suspend fun restore(): ScreenRestoreOutcome = ScreenRestoreOutcome.Success(emptySet())
             },
@@ -2814,7 +3233,7 @@ class AppActorUiActionsAndCheckoutTest {
                     screenContext: AppActorScreensScreenContext?,
                 ): ScreenPurchaseOutcome {
                     purchaseCalls += 1
-                    return ScreenPurchaseOutcome.Cancelled
+                    return ScreenPurchaseOutcome.Cancelled(resolved.lookupKey, resolved.productId)
                 }
 
                 override suspend fun restore(): ScreenRestoreOutcome = ScreenRestoreOutcome.Success(emptySet())
@@ -2854,7 +3273,7 @@ class AppActorUiActionsAndCheckoutTest {
                     resolved: ResolvedCheckoutPackage,
                     expectedPricingPhases: List<AppActorPricingPhase>,
                     screenContext: AppActorScreensScreenContext?,
-                ): ScreenPurchaseOutcome = ScreenPurchaseOutcome.Cancelled
+                ): ScreenPurchaseOutcome = ScreenPurchaseOutcome.Cancelled(resolved.lookupKey, resolved.productId)
 
                 override suspend fun restore(): ScreenRestoreOutcome = ScreenRestoreOutcome.Success(emptySet())
             },
@@ -2938,7 +3357,7 @@ class AppActorUiActionsAndCheckoutTest {
                     resolved: ResolvedCheckoutPackage,
                     expectedPricingPhases: List<AppActorPricingPhase>,
                     screenContext: AppActorScreensScreenContext?,
-                ): ScreenPurchaseOutcome = ScreenPurchaseOutcome.Cancelled
+                ): ScreenPurchaseOutcome = ScreenPurchaseOutcome.Cancelled(resolved.lookupKey, resolved.productId)
 
                 override suspend fun restore(): ScreenRestoreOutcome = ScreenRestoreOutcome.Success(emptySet())
             },
@@ -3103,12 +3522,14 @@ class AppActorUiActionsAndCheckoutTest {
     }
 
     @Test
-    fun `AppActorError toWireCode returns deterministic non-minified wire codes`() {
-        assertEquals("PurchaseAlreadyInProgress", AppActorError.PurchaseAlreadyInProgress.toWireCode())
-        assertEquals("InvalidOffer", AppActorError.InvalidOffer("bad").toWireCode())
-        assertEquals("SignatureTimestampOutOfRange", AppActorError.SignatureTimestampOutOfRange("skew").toWireCode())
-        assertEquals("Server", AppActorError.Server("err", statusCode = 500).toWireCode())
-        assertEquals("Network", AppActorError.Network("offline").toWireCode())
+    fun `AppActorError toWireCode uses canonical bridge codes`() {
+        assertEquals("PURCHASE_FAILED", AppActorError.PurchaseFailed("declined").toWireCode())
+        assertEquals("VALIDATION", AppActorError.InvalidConfiguration("invalid").toWireCode())
+        assertEquals("PURCHASE_ALREADY_IN_PROGRESS", AppActorError.PurchaseAlreadyInProgress.toWireCode())
+        assertEquals("INVALID_OFFER", AppActorError.InvalidOffer("bad").toWireCode())
+        assertEquals("SIGNATURE_VERIFICATION_FAILED", AppActorError.SignatureTimestampOutOfRange("skew").toWireCode())
+        assertEquals("SERVER", AppActorError.Server("err", statusCode = 500).toWireCode())
+        assertEquals("NETWORK", AppActorError.Network("offline").toWireCode())
     }
 
     private fun measureAndLayout(controller: org.robolectric.android.controller.ActivityController<ComponentActivity>) {

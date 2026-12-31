@@ -1518,7 +1518,7 @@ class AppActorUiPresentationTest {
     }
 
     @Test
-    fun `AutoNavigate defers while isStoreBusy and hidden embed gates AutoNavigate and onAppear`() {
+    fun `AutoNavigate defers while the embed is hidden or the store is busy`() {
         val flow = ResolvedFlowDecoder.decode(
             """
             {
@@ -1535,7 +1535,6 @@ class AppActorUiPresentationTest {
                   "type": "Screen",
                   "id": "s1",
                   "autoNavigate": { "afterMs": 200, "action": { "type": "navigate", "screen": "s2" } },
-                  "onAppear": { "delayMs": 0, "action": { "type": "requestReview" } },
                   "body": { "type": "ScreenBody" }
                 },
                 {
@@ -1547,11 +1546,7 @@ class AppActorUiPresentationTest {
             }
             """.trimIndent(),
         )
-        var reviewCalls = 0
-        val session = ScreenPresentationSession.local(
-            flow = flow,
-            reviewRequester = { reviewCalls += 1 },
-        )
+        val session = ScreenPresentationSession.local(flow = flow)
         session.setLifecycleState(visible = true, backgrounded = false, covered = false)
         val hasBounds = mutableStateOf(false)
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
@@ -1563,17 +1558,15 @@ class AppActorUiPresentationTest {
                     hasVisibleBounds = hasBounds.value,
                 )
             }
-            // Offscreen embed must NOT fire onAppear or AutoNavigate.
+            // Keep the embed hidden beyond the AutoNavigate delay.
             layoutAndFindRoot(controller)
-            Thread.sleep(150L)
+            Thread.sleep(220L)
             layoutAndFindRoot(controller)
-            assertEquals(0, reviewCalls)
             assertEquals(listOf("s1"), session.navigationState.stack)
 
-            // Become visible: onAppear fires once. Immediately mark store busy so AutoNavigate pauses.
+            // Pause AutoNavigate while store work is in progress.
             hasBounds.value = true
             layoutAndFindRoot(controller)
-            assertEquals(1, reviewCalls)
             session.busyActionKey = "restore"
             layoutAndFindRoot(controller)
             Thread.sleep(220L)

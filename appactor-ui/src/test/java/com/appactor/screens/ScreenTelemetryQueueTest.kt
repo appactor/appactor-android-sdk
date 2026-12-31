@@ -415,7 +415,7 @@ class ScreenTelemetryQueueTest {
     }
 
     @Test
-    fun `strict flat JSON omits nulls excludes screenContext preserves offset and untrimmed appUserId and sends zero nonce headers`() = runBlocking {
+    fun `strict flat JSON omits nulls excludes screenContext normalizes time to UTC and preserves untrimmed appUserId and sends zero nonce headers`() = runBlocking {
         val capturedRequests = CopyOnWriteArrayList<RecordedRequest>()
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
@@ -477,7 +477,7 @@ class ScreenTelemetryQueueTest {
 
         assertEquals("screen_shown", first.getValue("eventType").jsonPrimitive.content)
         assertEquals("production", first.getValue("environment").jsonPrimitive.content)
-        assertEquals("2026-12-27T22:20:00.123+03:00", first.getValue("occurredAt").jsonPrimitive.content)
+        assertEquals("2026-12-27T19:20:00.123Z", first.getValue("occurredAt").jsonPrimitive.content)
         assertNotNull(OffsetDateTime.parse(first.getValue("occurredAt").jsonPrimitive.content))
         assertEquals(" user_spaced ", first.getValue("appUserId").jsonPrimitive.content)
         assertFalse(first.containsKey("screenContext"))
@@ -496,6 +496,42 @@ class ScreenTelemetryQueueTest {
     }
 
     @Test
+    fun `disk reload preserves the four strict event shapes and the original presentation day`() = runBlocking {
+        val queue = newQueue(scope = TestScope(StandardTestDispatcher()))
+        val funnel = PresentationFunnel(queue)
+        funnel.commit(sampleExposure(), "A")
+        funnel.navigate("navigate", "B", "2026-12-28T00:00:01Z")
+        funnel.dismiss(FlowDismissReason.USER_DISMISSED, "2026-12-28T00:00:02Z")
+        queue.close()
+
+        val saved = Json.parseToJsonElement(queue.namespace.telemetryQueueFile.readText())
+            .jsonObject.getValue("events").jsonArray.map { it.jsonObject }
+        val common = setOf(
+            "eventId", "eventType", "environment", "occurredAt", "presentationId", "screenId",
+            "revisionId", "buildId", "placementId", "campaignId", "variantId", "splitVersion",
+            "appUserId", "presentationDay",
+        )
+        assertEquals(common, saved.first().keys)
+        saved.subList(1, 4).forEach { assertEquals(common + setOf("stepId", "visitId"), it.keys) }
+        assertEquals(common + setOf("stepId", "dismissReason"), saved.last().keys)
+        assertEquals(
+            listOf("screen_shown", "step_viewed", "step_completed", "step_viewed", "flow_dismissed"),
+            saved.map { it.getValue("eventType").jsonPrimitive.content },
+        )
+        assertTrue(saved.all { it.getValue("presentationDay").jsonPrimitive.content == "2026-12-27" })
+        assertEquals("user_dismissed", saved.last().getValue("dismissReason").jsonPrimitive.content)
+        assertEquals(5, saved.map { UUID.fromString(it.getValue("eventId").jsonPrimitive.content) }.toSet().size)
+
+        val reloaded = newQueue()
+        assertEquals(5, reloaded.queuedCount())
+        server.enqueue(MockResponse().setResponseCode(202))
+        assertEquals(TelemetryFlushResult.Completed(5, 0), reloaded.flush())
+        val posted = Json.parseToJsonElement(server.takeRequest().body.readUtf8()).jsonObject
+        assertEquals(saved, posted.getValue("events").jsonArray)
+        reloaded.close()
+    }
+
+    @Test
     fun `PREVIEW environment queues zero telemetry events and writes nothing to disk`() = runBlocking {
         val requests = AtomicInteger(0)
         server.dispatcher = object : Dispatcher() {
@@ -507,6 +543,10 @@ class ScreenTelemetryQueueTest {
         val previewQueue = newQueue(environment = ScreenEnvironment.PREVIEW, debounceMs = 10L)
         assertFalse(previewQueue.enqueue(sampleExposure(environment = "preview")))
         assertFalse(previewQueue.enqueue(sampleExposure(environment = "production")))
+        val preview = PresentationFunnel(previewQueue)
+        preview.commit(sampleExposure(environment = "preview"), "A")
+        preview.navigate("navigate", "B", "2026-12-28T00:00:01Z")
+        preview.dismiss(FlowDismissReason.HOST_DISMISSED, "2026-12-28T00:00:02Z")
         assertEquals(0, previewQueue.queuedCount())
         assertTrue(previewQueue.flush() is TelemetryFlushResult.SkippedPreview)
         assertEquals(0, requests.get())
@@ -605,7 +645,8 @@ class ScreenTelemetryQueueTest {
             environment = "preview",
             pack = pack,
             isOfflineFallback = false,
-            commitAction = { true },
+            commitAction = { _, _ -> true },
+            nowEpochSecondsProvider = { 0.0 },
             dismissAction = {},
             cancelAction = {},
         )

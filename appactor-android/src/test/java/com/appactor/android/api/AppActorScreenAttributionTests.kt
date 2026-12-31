@@ -88,6 +88,7 @@ class AppActorScreenAttributionTests {
             buildId = "44444444-4444-7444-8444-444444444444",
             environment = "production",
             packageKey = packageKey,
+            stepId = "plans",
         )
 
     private class MutablePurchaseStoreAdapter(
@@ -117,7 +118,7 @@ class AppActorScreenAttributionTests {
     }
 
     @Test
-    fun `screen purchase propagates all 10 fields and auto-fills packageKey, while regular external and restore carry null`() = runBlocking {
+    fun `screen purchase propagates all attribution fields and auto-fills packageKey, while regular external and restore carry null`() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val postedReceipts = CopyOnWriteArrayList<AppActorGoogleReceiptRequestDTO>()
         val restoreCalls = AtomicInteger(0)
@@ -214,6 +215,7 @@ class AppActorScreenAttributionTests {
             assertEquals("44444444-4444-7444-8444-444444444444", ctx.buildId)
             assertEquals("production", ctx.environment)
             assertEquals("pro_annual", ctx.packageKey)
+            assertEquals("plans", ctx.stepId)
 
             // 2. Cancelled screen purchase clears attempt marker.
             launchResultRef.set(AppActorStorePurchaseLaunchResult.Cancelled)
@@ -270,7 +272,7 @@ class AppActorScreenAttributionTests {
     }
 
     @Test
-    fun `pending purchase and receipt queue retry preserve original user and all 10 screenContext fields across logIn`() = runBlocking {
+    fun `pending purchase and receipt queue retry preserve original user and all screenContext fields across logIn`() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val storageDir = AppActorProjectStorage.open(context, "pk_test_pending_attr")
         val postedReceipts = CopyOnWriteArrayList<AppActorGoogleReceiptRequestDTO>()
@@ -360,6 +362,7 @@ class AppActorScreenAttributionTests {
             val queuedCtx = requireNotNull(persisted.screenContext)
             assertEquals("onboarding", queuedCtx.placementId)
             assertEquals("explicit_pkg_key", queuedCtx.packageKey)
+            assertEquals("plans", queuedCtx.stepId)
             assertEquals("production", queuedCtx.environment)
             assertEquals("44444444-4444-7444-8444-444444444444", queuedCtx.buildId)
 
@@ -397,20 +400,7 @@ class AppActorScreenAttributionTests {
             operationEpoch = 42L,
             screenContext = fullScreenContext(packageKey = "pro_annual").copy(
                 environment = "production",
-            ).let {
-                com.appactor.android.models.AppActorScreenContext(
-                    placementId = it.placementId,
-                    campaignId = it.campaignId,
-                    variantId = it.variantId,
-                    splitVersion = it.splitVersion,
-                    presentationId = it.presentationId,
-                    screenId = it.screenId,
-                    revisionId = it.revisionId,
-                    buildId = it.buildId,
-                    environment = it.environment,
-                    packageKey = it.packageKey,
-                )
-            },
+            ).toInternal(),
         )
         val raw = attributedAttempt.toPendingEntry(productId = "prod_1", recordedAtMillis = 1_710_000_001_000L)
         val parsed = requireNotNull(PendingPurchaseEntry.parse(raw))
