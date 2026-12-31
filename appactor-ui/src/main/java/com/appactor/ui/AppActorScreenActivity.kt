@@ -15,7 +15,7 @@ import com.appactor.screens.NavigationStateMachine
 
 /** Non-exported host Activity for presented AppActor flows. */
 @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
-public class AppActorScreenActivity : ComponentActivity() {
+public open class AppActorScreenActivity : ComponentActivity() {
     private var session: ScreenPresentationSession? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -35,6 +35,7 @@ public class AppActorScreenActivity : ComponentActivity() {
             object : OnBackPressedCallback(true) {
                 override fun handleOnBackPressed() {
                     val active = session ?: return finish()
+                    if (active.isStoreBusy) return
                     active.applyNavigationAction(NavigationAction(type = "back"))
                 }
             },
@@ -104,3 +105,6 @@ public class AppActorScreenActivity : ComponentActivity() {
         super.onDestroy()
     }
 }
+
+/** A sheet with no underlying flow screen must show the presenting app through the scrim. */
+internal class AppActorSheetActivity : AppActorScreenActivity()

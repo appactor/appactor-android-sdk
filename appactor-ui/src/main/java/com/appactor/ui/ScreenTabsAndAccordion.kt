@@ -602,6 +602,7 @@ internal fun RenderAccordion(
     val bgClipShape = resolveNodeClipShape(style.decoratedNode)
 
     val nodeInteractive = LocalNodeInteractive.current
+    val strings = ScreenLocalizedStrings.tableFor(context.language)
     val accordionContent: @Composable () -> Unit = {
         Column(modifier = Modifier.fillMaxWidth()) {
             Row(
@@ -631,7 +632,7 @@ internal fun RenderAccordion(
                                 )
                                 .semantics(mergeDescendants = true) {
                                     role = Role.Button
-                                    stateDescription = if (expanded) "Expanded" else "Collapsed"
+                                    stateDescription = if (expanded) strings.expanded else strings.collapsed
                                     if (a11yLabel != null) contentDescription = a11yLabel
                                 }
                         },

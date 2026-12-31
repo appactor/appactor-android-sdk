@@ -5,6 +5,7 @@ import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import com.appactor.android.models.AppActorAttributeValue
 import com.appactor.screens.ActionResultNormalizer
 import java.util.concurrent.ConcurrentHashMap
 
@@ -20,10 +21,15 @@ internal data class InternalScreenActionContext(
     val screenId: String? = null,
     val sourceNodeId: String? = null,
 ) {
-    fun toPublic(): ScreenActionContext = ScreenActionContext(
+    fun toPublic(
+        params: Map<String, AppActorAttributeValue> = emptyMap(),
+        answers: Map<String, AppActorAttributeValue> = emptyMap(),
+    ): ScreenActionContext = ScreenActionContext(
         name = name,
         screenId = screenId,
         payload = payload,
+        params = params,
+        answers = answers,
     )
 }
 

@@ -245,7 +245,7 @@ internal fun RenderCountdown(
 
     var remainingMs by remember(anchor) { mutableLongStateOf(readRemainingMs()) }
     var localFired by remember(anchor) { mutableStateOf(false) }
-    val parentActive = LocalContentActive.current
+    val parentActive = context.isScreenActive && LocalContentActive.current
     val sessionActive = if (session != null) {
         !session.isDismissed && session.isVisible && !session.isBackgrounded && !session.isCovered
     } else {

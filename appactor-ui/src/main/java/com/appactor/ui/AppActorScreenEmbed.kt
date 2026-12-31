@@ -19,6 +19,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -75,6 +76,7 @@ public fun AppActorScreen(
 @Composable
 internal fun AppActorScreenContent(
     placementKey: String,
+    loadGeneration: Long = 0L,
     modifier: Modifier = Modifier,
     attributes: Map<String, AppActorAttributeValue> = emptyMap(),
     timeoutMs: Long? = null,
@@ -97,18 +99,19 @@ internal fun AppActorScreenContent(
     val currentAttributes by rememberUpdatedState(attributes)
     val currentTimeoutMs by rememberUpdatedState(timeoutMs)
     val currentDismissOnPurchase by rememberUpdatedState(dismissOnPurchase)
-    val currentOnEvent by rememberUpdatedState(onEvent)
     val currentOnError by rememberUpdatedState(onError)
 
-    val currentInputKey = "$placementKey\u0000$dismissOnPurchase"
-    var savedPresentationId by rememberSaveable(placementKey, dismissOnPurchase) {
+    val currentInputKey = "$placementKey\u0000$dismissOnPurchase\u0000$loadGeneration"
+    // Disposal can emit terminal events after the next load has composed.
+    val currentOnEvent by key(currentInputKey) { rememberUpdatedState(onEvent) }
+    var savedPresentationId by rememberSaveable(currentInputKey) {
         mutableStateOf<String?>(null)
     }
-    var dismissedForKey by rememberSaveable(placementKey, dismissOnPurchase) {
+    var dismissedForKey by rememberSaveable(currentInputKey) {
         mutableStateOf<String?>(null)
     }
     val isDismissedForCurrentInput = dismissedForKey == currentInputKey
-    var session by remember(placementKey, dismissOnPurchase) {
+    var session by remember(currentInputKey) {
         val restored = if (isDismissedForCurrentInput) {
             null
         } else {
@@ -121,11 +124,11 @@ internal fun AppActorScreenContent(
         }
         mutableStateOf(restored)
     }
-    var isLoading by remember(placementKey, dismissOnPurchase) {
+    var isLoading by remember(currentInputKey) {
         mutableStateOf(!isDismissedForCurrentInput && session == null)
     }
 
-    LaunchedEffect(placementKey, dismissOnPurchase) {
+    LaunchedEffect(currentInputKey) {
         if (isDismissedForCurrentInput) {
             savedPresentationId = null
             session = null
@@ -266,10 +269,11 @@ internal fun AppActorScreenContent(
         }
     }
 
+    var hasVisibleBounds by remember(activeSession) { mutableStateOf(false) }
     val canGoBack = activeSession != null &&
         !activeSession.isDismissed &&
-        (activeSession.navigationState.stack.size > 1 || activeSession.navigationState.sheet != null)
-    BackHandler(enabled = canGoBack) {
+        (activeSession.isStoreBusy || activeSession.navigationState.stack.size > 1 || activeSession.navigationState.sheet != null)
+    BackHandler(enabled = hasVisibleBounds && canGoBack) {
         activeSession?.applyNavigationAction(NavigationAction(type = "back"))
     }
 
@@ -312,7 +316,6 @@ internal fun AppActorScreenContent(
             CircularProgressIndicator()
         }
         activeSession != null && !activeSession.isDismissed -> {
-            var hasVisibleBounds by remember(activeSession) { mutableStateOf(false) }
             FlowView(
                 session = activeSession,
                 modifier = modifier.onGloballyPositioned { coordinates ->
@@ -570,6 +573,7 @@ public class AppActorScreenView @JvmOverloads public constructor(
     defStyleAttr: Int = 0,
 ) : AbstractComposeView(context, attrs, defStyleAttr) {
     private class LoadConfig(
+        val loadGeneration: Long,
         val placementKey: String,
         val attributes: Map<String, AppActorAttributeValue>,
         val timeoutMs: Long?,
@@ -614,6 +618,7 @@ public class AppActorScreenView @JvmOverloads public constructor(
         onError: ((ScreenError) -> Unit)? = null,
     ) {
         config = LoadConfig(
+            loadGeneration = (config?.loadGeneration ?: 0L) + 1L,
             placementKey = placementKey,
             attributes = attributes.toMap(),
             timeoutMs = timeoutMs,
@@ -626,13 +631,15 @@ public class AppActorScreenView @JvmOverloads public constructor(
     @Composable
     public override fun Content() {
         val active = config ?: return
-        AppActorScreen(
+        AppActorScreenContent(
+            loadGeneration = active.loadGeneration,
             placementKey = active.placementKey,
             attributes = active.attributes,
             timeoutMs = active.timeoutMs,
             dismissOnPurchase = active.dismissOnPurchase,
             onEvent = active.onEvent,
             onError = active.onError,
+            prepareSession = AppActorUI::preparePlacementSession,
         )
     }
 }

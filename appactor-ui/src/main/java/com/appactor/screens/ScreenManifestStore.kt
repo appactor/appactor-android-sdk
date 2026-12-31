@@ -67,18 +67,17 @@ internal class ScreenManifestStore(
     fun loadValid(
         nowEpochSeconds: Double,
         allowedKeyIds: Set<String>? = null,
-    ): VerifiedManifestSnapshot? = lock.withLock {
-        val snapshot = loadIntegrityVerifiedUnlocked() ?: return null
-        if (allowedKeyIds != null && snapshot.keyId != null && snapshot.keyId !in allowedKeyIds) {
-            return null
-        }
-        return if (snapshot.isExpired(nowEpochSeconds)) null else snapshot
+    ): VerifiedManifestSnapshot? = loadForRevalidation()?.takeIf {
+        (allowedKeyIds == null || it.keyId == null || it.keyId in allowedKeyIds) && !it.isExpired(nowEpochSeconds)
     }
 
-    /**
-     * Loads an integrity-verified snapshot regardless of expiry strictly for `If-None-Match`
-     * conditional revalidation (`304`) and preserving known `blockedRevisionIds` for Tier 2.
-     */
+    /** Only expiry may be waived on a transient error. Require a known signing key. */
+    fun loadStaleIfError(nowEpochSeconds: Double, allowedKeyIds: Set<String>): VerifiedManifestSnapshot? =
+        loadForRevalidation()?.takeIf {
+            nowEpochSeconds.isFinite() && nowEpochSeconds >= it.expiresAt && it.keyId in allowedKeyIds
+        }
+
+    /** Ignores expiry for conditional requests, revocations and offline recovery. */
     fun loadForRevalidation(): VerifiedManifestSnapshot? = lock.withLock {
         loadIntegrityVerifiedUnlocked()
     }

@@ -7,8 +7,10 @@ import android.os.Looper
 import android.telephony.TelephonyManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.snapshots.Snapshot
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.AlignmentLine
@@ -16,6 +18,7 @@ import androidx.compose.ui.layout.Measurable
 import androidx.compose.ui.layout.MeasureResult
 import androidx.compose.ui.layout.MeasureScope
 import androidx.compose.ui.layout.Placeable
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
@@ -1344,11 +1347,150 @@ class AppActorUiPresentationTest {
     }
 
     @Test
+    fun `one motion observer serves all buttons in a flow and is removed on disposal`() {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        val activity = controller.get()
+        val resolver = Shadows.shadowOf(activity.contentResolver)
+        val uri = android.provider.Settings.Global.getUriFor(android.provider.Settings.Global.ANIMATOR_DURATION_SCALE)
+        val buttons = List(8) { """{"type":"Button"}""" }.joinToString()
+        val flow = ResolvedFlowDecoder.decode(sampleFlowJson().replace(""" "children": [""", """ "children": [$buttons,"""))
+        val session = ScreenPresentationSession.local(flow)
+        val mounted = mutableStateOf(false)
+        try {
+            activity.setContent { if (mounted.value) FlowView(session) }
+            layoutAndFindRoot(controller)
+            val baseline = resolver.getContentObservers(uri).size
+            mounted.value = true
+            layoutAndFindRoot(controller)
+            assertEquals(baseline + 1, resolver.getContentObservers(uri).size)
+            mounted.value = false
+            layoutAndFindRoot(controller)
+            assertEquals(baseline, resolver.getContentObservers(uri).size)
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    fun `only standalone sheet launches use a translucent activity`() {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        val activity = controller.get()
+        try {
+            for (sheet in listOf(false, true)) {
+                val json = if (sheet) sampleFlowJson().replace("fullscreen", "bottomSheet") else sampleFlowJson()
+                val result = AppActorUI.presentFlow(activity, ResolvedFlowDecoder.decode(json))
+                assertTrue(result is com.appactor.ui.ScreenOperationResult.Success)
+                val intent = Shadows.shadowOf(activity).nextStartedActivity
+                val info = activity.packageManager.getActivityInfo(intent.component!!, 0)
+                val theme = activity.resources.newTheme().apply { applyStyle(info.themeResource, true) }
+                val attrs = theme.obtainStyledAttributes(intArrayOf(android.R.attr.windowIsTranslucent))
+                assertEquals(sheet, attrs.getBoolean(0, false))
+                attrs.recycle()
+                AppActorUI.dismiss()
+            }
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    fun `view load retries the same placement after an error`() {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        val view = AppActorScreenView(controller.get())
+        var errors = 0
+        try {
+            controller.get().setContentView(view)
+            for (attempt in 1..2) {
+                view.load("paywall", onError = { errors++ })
+                layoutAndFindRoot(controller)
+                assertEquals(attempt, errors)
+            }
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    fun `reloading the same placement sends terminal events only to the previous callback`() = runBlocking {
+        val prepared = (newCoordinator {}.presentPlacement("paywall", preferredLocales = listOf("en-US"))
+            as ScreenOperationResult.Success).value
+        val dispatcher = StandardTestDispatcher()
+        val first = ScreenPresentationSession(
+            prepared.presentationId, sampleFlow(), prepared, apiKey,
+            impressionDispatcher = dispatcher, mainDispatcher = dispatcher,
+        )
+        val generation = mutableStateOf(1L)
+        val oldEvents = mutableListOf<ScreenEvent>()
+        val newEvents = mutableListOf<ScreenEvent>()
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        try {
+            controller.get().setContent {
+                val load = generation.value
+                val events = if (load == 1L) oldEvents else newEvents
+                AppActorScreenContent(
+                    placementKey = "paywall",
+                    loadGeneration = load,
+                    onEvent = { events.add(it) },
+                    prepareSession = { _, _, _, _, _, listener ->
+                        val session = if (load == 1L) first else ScreenPresentationSession.local(sampleFlow())
+                        session.onEvent = listener
+                        com.appactor.ui.ScreenOperationResult.Success(session)
+                    },
+                )
+            }
+            layoutAndFindRoot(controller)
+            first.onContentRendered()
+            dispatcher.scheduler.runCurrent()
+            assertTrue(first.hasCommittedImpression)
+            first.setFieldValue("name", "Ada")
+            generation.value++
+            layoutAndFindRoot(controller)
+
+            assertEquals(listOf(
+                ScreenEvent.AnswersCollected(mapOf("name" to AppActorAttributeValue.string("Ada"))),
+                ScreenEvent.Dismissed,
+            ), oldEvents.takeLast(2))
+            assertFalse(newEvents.any { it is ScreenEvent.AnswersCollected || it == ScreenEvent.Dismissed })
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    fun `embedded back handler ignores a zero sized view even during checkout`() {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        val activity = controller.get()
+        val session = ScreenPresentationSession.local(sampleFlow(), placementKey = "paywall")
+        session.busyActionKey = "purchase:monthly"
+        val visible = mutableStateOf(false)
+        try {
+            activity.setContent {
+                AppActorScreenContent(
+                    placementKey = "paywall",
+                    modifier = Modifier.size(if (visible.value) 100.dp else 0.dp),
+                    prepareSession = { _, _, _, _, _, _ -> com.appactor.ui.ScreenOperationResult.Success(session) },
+                )
+            }
+            layoutAndFindRoot(controller)
+            assertFalse(activity.onBackPressedDispatcher.hasEnabledCallbacks())
+            visible.value = true
+            layoutAndFindRoot(controller)
+            assertTrue(activity.onBackPressedDispatcher.hasEnabledCallbacks())
+            visible.value = false
+            layoutAndFindRoot(controller)
+            assertFalse(activity.onBackPressedDispatcher.hasEnabledCallbacks())
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
     fun `embedded AppActorScreen persists dismissal across rotation and resets when placementKey changes`() {
         val loadCount = AtomicInteger(0)
         val loadedPlacements = mutableListOf<String>()
         lateinit var lastSession: ScreenPresentationSession
         val placementState = mutableStateOf("onboarding")
+        val generation = mutableStateOf(1L)
         val prepareFake: suspend (
             android.content.Context,
             String,
@@ -1375,6 +1517,7 @@ class AppActorUiPresentationTest {
             controller.get().setContent {
                 AppActorScreenContent(
                     placementKey = placementState.value,
+                    loadGeneration = generation.value,
                     prepareSession = prepareFake,
                 )
             }
@@ -1407,6 +1550,12 @@ class AppActorUiPresentationTest {
             layoutAndFindRoot(controller2)
             assertEquals(2, loadCount.get())
             assertEquals(listOf("onboarding", "paywall"), loadedPlacements)
+            lastSession.dismiss()
+            layoutAndFindRoot(controller2)
+            generation.value++
+            layoutAndFindRoot(controller2)
+            assertEquals(listOf("onboarding", "paywall", "paywall"), loadedPlacements)
+            assertFalse(lastSession.isDismissed)
         } finally {
             lastSession.dismiss()
             controller2.pause().stop().destroy()

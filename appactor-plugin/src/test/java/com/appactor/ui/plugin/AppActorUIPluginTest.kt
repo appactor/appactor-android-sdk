@@ -3,6 +3,7 @@ package com.appactor.ui.plugin
 import android.app.Activity
 import com.appactor.android.api.AppActor
 import com.appactor.android.models.AppActorAttributeValue
+import com.appactor.ui.ScreenActionContext
 import com.appactor.ui.ScreenCustomActionHandler
 import com.appactor.ui.ScreenCustomActionResult
 import com.appactor.ui.ScreenEnvironment
@@ -224,6 +225,25 @@ class AppActorUIPluginTest {
         ).getValue("error").jsonObject
         assertEquals(3007, blocked.getValue("code").jsonPrimitive.int)
         assertEquals("future_cap, another_cap", blocked.getValue("detail").jsonPrimitive.content)
+    }
+
+    @Test
+    fun `screen action bridge encodes typed params separately from form answers`() = runBlocking {
+        val host = FakeHost()
+        val events = CopyOnWriteArrayList<Pair<String, JsonObject>>()
+        val listener = UiPluginEventListener { name, json -> events.add(name to parse(json)) }
+        val router = UiPluginRouter(activityProvider = { null }, listenerProvider = { listener }, host = host)
+        router.route("register_screen_action", """{"name":"save"}""")
+        val context = ScreenActionContext(
+            name = "save",
+            params = mapOf("step" to AppActorAttributeValue.number(2)),
+            answers = mapOf("news" to AppActorAttributeValue.bool(false)),
+        )
+        val job = launch { host.actionHandlers.getValue("save").handle(context) }
+        val request = awaitEvent(events, "screen_action_requested")
+        assertEquals(parse("""{"step":2.0}"""), request["params"])
+        assertEquals(parse("""{"news":false}"""), request["answers"])
+        job.cancelAndJoin()
     }
 
     @Test
@@ -656,6 +676,8 @@ class AppActorUIPluginTest {
     fun `screen events encode all lifecycle commerce action and navigation variants`() {
         val events = listOf(
             ScreenEvent.Presented to """{"presentation_id":"p1","type":"presented"}""",
+            ScreenEvent.AnswersCollected(mapOf("goals" to AppActorAttributeValue.stringArray(listOf("a", "b")))) to
+                """{"presentation_id":"p1","type":"answers_collected","answers":{"goals":["a","b"]}}""",
             ScreenEvent.Dismissed to """{"presentation_id":"p1","type":"dismissed"}""",
             ScreenEvent.Purchase(ScreenPurchaseOutcome.Success("annual", "sku", "GPA.123", setOf("pro", "ads"))) to
                 """{"presentation_id":"p1","type":"purchase","outcome":"success","package_key":"annual","product_id":"sku","transaction_id":"GPA.123","active_entitlement_keys":["ads","pro"],"code":null,"message":null}""",

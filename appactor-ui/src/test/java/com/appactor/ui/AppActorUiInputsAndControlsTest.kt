@@ -8,6 +8,7 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
+import com.appactor.android.models.AppActorAttributeValue
 import com.appactor.screens.ConditionContext
 import com.appactor.screens.FlowStateStore
 import com.appactor.screens.NavigationAction
@@ -115,6 +116,8 @@ class AppActorUiInputsAndControlsTest {
         // Multi select enforces maxSelected = 2 and still rejects gate with 1 selection.
         val m1 = ScreenInputMath.choiceAnswerAfterTap("many", emptyList(), "mon", maxSelected = 2)
         session.setChoiceSelection("days", m1)
+        assertEquals(AppActorAttributeValue.string("weight"), session.collectedAnswers()["goal"])
+        assertEquals(AppActorAttributeValue.stringArray(listOf("mon")), session.collectedAnswers()["days"])
         assertEquals(listOf("days"), session.validateCurrentScreenGates().map { it.name })
 
         val m2 = ScreenInputMath.choiceAnswerAfterTap("many", m1, "wed", maxSelected = 2)
@@ -475,6 +478,44 @@ class AppActorUiInputsAndControlsTest {
     }
 
     @Test
+    fun `collected answers include active and visited defaults until overridden`() {
+        val flow = ResolvedFlowDecoder.decode(
+            """
+            {
+              "type":"Flow","schemaVersion":"1.0","compilerDigest":"defaults","minSdkVersion":"0.0.1",
+              "id":"defaults","language":"en","direction":"ltr","entry":"home","screens":[
+                {"type":"Screen","id":"home","body":{"type":"ScreenBody","child":{
+                  "type":"ChoiceGroup","name":"plan","select":"one",
+                  "children":[{"type":"Choice","value":"pro","selectedByDefault":true}]
+                }}},
+                {"type":"Screen","id":"settings","body":{"type":"ScreenBody","child":{"type":"Column","children":[
+                  {"type":"Switch","name":"alerts","defaultValue":true},
+                  {"type":"Slider","name":"score","step":5,"defaultValue":7},
+                  {"type":"Picker","name":"language","defaultValue":"tr","options":[{"value":"tr","label":"Türkçe"}]}
+                ]}}}
+              ]
+            }
+            """.trimIndent(),
+        )
+        val session = ScreenPresentationSession.local(flow)
+        val plan = mapOf("plan" to AppActorAttributeValue.string("pro"))
+        assertEquals(plan, session.collectedAnswers())
+        assertNull(session.stateStore.getChoiceAnswer("plan"))
+        session.applyNavigationAction(NavigationAction("navigate", "settings"))
+        val defaults = plan + mapOf(
+            "alerts" to AppActorAttributeValue.bool(true),
+            "score" to AppActorAttributeValue.number(5),
+            "language" to AppActorAttributeValue.string("tr"),
+        )
+        assertEquals(defaults, session.collectedAnswers())
+        session.setBooleanInput("alerts", null, false)
+        session.applyNavigationAction(NavigationAction("back"))
+        assertEquals(defaults + ("alerts" to AppActorAttributeValue.bool(false)), session.collectedAnswers())
+        session.setChoiceSelection("plan", emptyList())
+        assertFalse("plan" in session.collectedAnswers())
+    }
+
+    @Test
     fun `untouched ChoiceGroup and Picker defaults persist for routing and respect explicit clears`() {
         val flow = ResolvedFlowDecoder.decode(
             """
@@ -579,7 +620,7 @@ class AppActorUiInputsAndControlsTest {
               "compilerDigest": "b3-gate-nav",
               "minSdkVersion": "0.0.1",
               "id": "gate_nav_flow",
-              "language": "en",
+              "language": "tr",
               "direction": "ltr",
               "entry": "form",
               "screens": [
@@ -598,6 +639,12 @@ class AppActorUiInputsAndControlsTest {
                           "waits": true,
                           "onTap": { "type": "openSheet", "screen": "help_sheet" },
                           "child": { "type": "Text", "text": [{ "type": "literal", "value": "Help" }] }
+                        },
+                        {
+                          "type": "Button",
+                          "testTag": "continue_btn",
+                          "onTap": { "type": "navigate", "screen": "next" },
+                          "child": { "type": "Text", "text": [{ "type": "literal", "value": "Continue" }] }
                         },
                         {
                           "type": "Button",
@@ -622,7 +669,7 @@ class AppActorUiInputsAndControlsTest {
         val blocked = session.applyNavigationAction(NavigationAction(type = "navigate", screen = "next"))
         assertTrue(blocked is NavigationStepResult.Failure)
         assertEquals(listOf("form"), session.navigationState.stack)
-        assertEquals("This field is required", session.fieldErrors["email"])
+        assertEquals("Bu alan zorunludur", session.fieldErrors["email"])
 
         // openSheet, dismissSheet, back, and close are never blocked by gates.
         val opened = session.applyNavigationAction(NavigationAction(type = "openSheet", screen = "help_sheet"))
@@ -643,6 +690,11 @@ class AppActorUiInputsAndControlsTest {
         val skipNode = nodes.first { it.config.getOrNull(SemanticsProperties.TestTag) == "skip_btn" }
         assertNull(helpNode.config.getOrNull(SemanticsProperties.StateDescription))
         assertNull(skipNode.config.getOrNull(SemanticsProperties.StateDescription))
+
+        val continueNode = nodes.first { it.config.getOrNull(SemanticsProperties.TestTag) == "continue_btn" }
+        assertEquals("Devam etmek için zorunlu alanları doldurun", continueNode.config.getOrNull(SemanticsProperties.StateDescription))
+        continueNode.config[SemanticsActions.OnClick].action!!.invoke()
+        assertEquals(listOf("form"), session.navigationState.stack)
 
         skipNode.config[SemanticsActions.OnClick].action?.invoke()
         Shadows.shadowOf(Looper.getMainLooper()).idle()

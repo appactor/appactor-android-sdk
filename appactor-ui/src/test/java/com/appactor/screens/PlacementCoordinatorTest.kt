@@ -450,6 +450,64 @@ class PlacementCoordinatorTest {
     }
 
     @Test
+    fun `expired Tier 1 survives restart and transient refresh errors but still enforces revocations`() = runBlocking {
+        val now = System.currentTimeMillis() / 1000L
+        var clock = now.toDouble()
+        val (artifact, gzip) = ScreenTestFixtures.buildArtifact("en-US", """{"tier":1}""".toByteArray())
+        fun repository() = ScreenRepository(
+            tempDir, ScreenTestFixtures.API_KEY, ScreenTestFixtures.APP_ID, baseUrl(),
+            keyring = signer.keyring, allowInsecureLocalhost = true,
+            nowEpochSecondsProvider = { clock }, backgroundScope = scope,
+        )
+        serveManifestAndPack(singleVariantManifest(artifact), artifact, gzip, now)
+        assertTrue(repository().loadScreenPack("paywall_main", listOf("en-US")) is ScreenOperationResult.Success)
+
+        clock += 600
+        val repo = repository()
+        val coordinator = PresentationCoordinator(repo, runtimeSnapshotProvider = { snapshot() })
+        serveManifestAndPack("{}", artifact, gzip, now, manifestStatus = 503)
+        for (budget in listOf(5_000L, 0L)) {
+            val result = coordinator.presentPlacement("onboarding", timeoutMs = budget) as ScreenOperationResult.Success
+            assertTrue(result.value.pack.fromCache)
+            assertFalse(result.value.isOfflineFallback)
+            assertNotNull(result.value.campaignId)
+            result.value.cancel()
+        }
+        assertNull(repo.currentValidManifestSnapshot())
+        val embedded = signer.offlinePackV2Envelope(
+            issuedAt = java.time.Instant.ofEpochSecond(now - 60).toString(),
+            refreshAfter = java.time.Instant.ofEpochSecond(now + 3600).toString(),
+            expiresAt = java.time.Instant.ofEpochSecond(now + 86400).toString(),
+        )
+        repo.registerFallbackScreen("other", embedded)
+        val other = (coordinator.presentPlacement("other") as ScreenOperationResult.Success).value
+        assertTrue(other.isOfflineFallback)
+        other.cancel()
+        repo.manifestStore.mergeAndSaveBlockedRevisionIds(listOf(revId))
+        assertEquals(
+            ScreenOperationResult.Failure(ScreenError.Skipped("revision_blocked")),
+            coordinator.presentPlacement("onboarding"),
+        )
+    }
+
+    @Test
+    fun `a verified pack can be presented even when it exceeds the CAS budget`() = runBlocking {
+        val (artifact, gzip) = ScreenTestFixtures.buildArtifact("en-US", """{"tier":1}""".toByteArray())
+        serveManifestAndPack(singleVariantManifest(artifact), artifact, gzip, System.currentTimeMillis() / 1000L)
+        val repo = ScreenRepository(
+            tempDir, ScreenTestFixtures.API_KEY, baseUrl = baseUrl(), keyring = signer.keyring,
+            allowInsecureLocalhost = true, casMaxBytes = 1, backgroundScope = scope,
+        )
+        val coordinator = PresentationCoordinator(repo, runtimeSnapshotProvider = { snapshot() })
+        val prepared = (coordinator.presentPlacement("onboarding") as ScreenOperationResult.Success).value
+        assertFalse(prepared.pack.fromCache)
+        assertEquals(artifact.jsonSha256, ScreenCrypto.sha256Hex(prepared.pack.jsonBytes))
+        assertEquals(0, repo.casStats().entryCount)
+        assertTrue(prepared.commitFirstVisibleFrame())
+        prepared.dismiss()
+    }
+
+    @Test
     fun `online targeting rejection, frequency cap, revocation, and no-match never invoke Tier 2 fallback while unavailable does`() = runBlocking {
         val nowSecLong = System.currentTimeMillis() / 1000L
         val nowSec = nowSecLong.toDouble()

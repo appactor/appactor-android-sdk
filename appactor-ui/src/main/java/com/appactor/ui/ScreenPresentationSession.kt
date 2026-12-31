@@ -9,6 +9,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.Snapshot
 import com.appactor.android.api.AppActor
+import com.appactor.android.models.AppActorAttributeValue
 import com.appactor.android.models.AppActorConfigValue
 import com.appactor.android.models.AppActorRemoteConfigs
 import com.appactor.android.spi.AppActorScreensScreenContext
@@ -29,6 +30,7 @@ import com.appactor.screens.RouteEvaluator
 import com.appactor.screens.RouteTarget
 import com.appactor.screens.ScreenTextDirection
 import com.appactor.screens.jsonString
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -88,6 +90,10 @@ internal class ScreenPresentationSession(
     val impressionScope: CoroutineScope = CoroutineScope(SupervisorJob() + impressionDispatcher)
     val mainScope: CoroutineScope = CoroutineScope(SupervisorJob() + mainDispatcher)
     val actionScope: CoroutineScope = CoroutineScope(SupervisorJob() + actionDispatcher)
+
+    // Billing can outlive the presentation. Only the store coroutine retains its listeners.
+    private val checkoutJob = SupervisorJob()
+    val checkoutScope = CoroutineScope(checkoutJob + actionDispatcher)
 
     private val initialPresentation: String? = flow.screenById(initialScreenId)?.presentation
     var navigationState: NavigationState by mutableStateOf(
@@ -171,6 +177,7 @@ internal class ScreenPresentationSession(
     internal data class PendingCheckoutRequest(
         val packageKey: String,
         val offeringKey: String?,
+        val isExplicitPackage: Boolean,
         val refreshedPackage: ResolvedCheckoutPackage,
         val refreshedMap: Map<String, ResolvedCheckoutPackage>,
         val screenContext: AppActorScreensScreenContext?,
@@ -253,9 +260,19 @@ internal class ScreenPresentationSession(
     internal val hasEventListener: Boolean
         get() = onEvent != null || globalEventListener() != null
 
-    internal fun emitEvent(event: ScreenEvent) {
-        onEvent?.invoke(event)
-        globalEventListener()?.invoke(placementKey, event)
+    internal fun emitEvent(
+        event: ScreenEvent,
+        listener: ((ScreenEvent) -> Unit)? = onEvent,
+        global: ((String?, ScreenEvent) -> Unit)? = globalEventListener(),
+    ) {
+        runCatching { listener?.invoke(event) }.onFailure { if (it is CancellationException) throw it }
+        runCatching { global?.invoke(placementKey, event) }.onFailure { if (it is CancellationException) throw it }
+    }
+
+    internal fun captureStoreListeners(): (ScreenEvent) -> Unit {
+        val listener = onEvent
+        val global = globalEventListener()
+        return { event -> emitEvent(event, onEvent ?: listener, globalEventListener() ?: global) }
     }
 
     internal fun emitPresentedOnce() {
@@ -264,11 +281,37 @@ internal class ScreenPresentationSession(
         }
     }
 
-    internal fun emitDismissedOnce() {
-        if (dismissedEmitted.compareAndSet(false, true)) {
+    private fun emitDismissedOnce(answers: Map<String, AppActorAttributeValue> = emptyMap()) {
+        if (!dismissedEmitted.compareAndSet(false, true)) return
+        try {
+            if (answers.isNotEmpty()) emitEvent(ScreenEvent.AnswersCollected(answers))
             emitEvent(ScreenEvent.Dismissed)
+        } finally {
+            onEvent = null
         }
     }
+
+    // The answer scope includes displayed defaults without committing them to the store.
+    internal fun collectedAnswers(): Map<String, AppActorAttributeValue> = buildMap {
+        for ((name, value) in conditionContext().answer.orEmpty()) {
+            when (value) {
+                is Boolean -> put(name, AppActorAttributeValue.bool(value))
+                is Double -> put(name, AppActorAttributeValue.number(value))
+                is String -> if (value.isNotBlank()) put(name, AppActorAttributeValue.string(value))
+                is List<*> -> {
+                    val values = value.filterIsInstance<String>()
+                    if (values.isEmpty()) continue
+                    // An includes condition can wrap even a single-select answer in a list.
+                    if (answerCatalog[name]?.select == "many" || values.size > 1) {
+                        put(name, AppActorAttributeValue.stringArray(values))
+                    } else {
+                        put(name, AppActorAttributeValue.string(values.first()))
+                    }
+                }
+            }
+        }
+    }
+
     private val hostActivityLock = Any()
     private var hostActivityRef: WeakReference<Activity>? = null
     private val consumedAutoNavigateScreens = ConcurrentHashMap.newKeySet<String>()
@@ -319,7 +362,7 @@ internal class ScreenPresentationSession(
     }
 
     /**
-     * Device-local `TextField` storage only. Never emitted to telemetry, logs, or external routers.
+     * Host-only `TextField` answer. Never emitted to telemetry or logs.
      * Clears any active inline error for [name] as soon as the edited value passes validation.
      */
     public fun setFieldValue(name: String, text: String) {
@@ -681,6 +724,9 @@ internal class ScreenPresentationSession(
         if (terminalFlag.get()) {
             return NavigationStepResult.Success(navigationState, dismissedFlow = true)
         }
+        if (isStoreBusy && action.type != "close") {
+            return NavigationStepResult.Failure(navigationState, NavigationErrorReason.INVALID_ACTION)
+        }
         if (action.type == "navigate" && !bypassGates && !passesNavigationGates()) {
             return NavigationStepResult.Failure(navigationState, NavigationErrorReason.INVALID_ACTION)
         }
@@ -692,12 +738,8 @@ internal class ScreenPresentationSession(
             val nextScreenId = NavigationStateMachine.activeScreenOf(result.state)
             val nextBaseScreenId = result.state.stack.lastOrNull()
             val nextSheetScreenId = result.state.sheet
-            if ((action.type == "navigate" || action.type == "openSheet") &&
-                (previousScreenId != nextScreenId || result.dismissedFlow)
-            ) {
-                persistActiveScreenDefaults(persistScalars = true)
-            }
             if (previousScreenId != null && previousScreenId != nextScreenId) {
+                persistActiveScreenDefaults(persistScalars = true)
                 activeAutoNavigateControllers.remove(previousScreenId)?.cancel()
                 consumedAutoNavigateScreens.remove(previousScreenId)
                 invalidateActiveCustomCalls()
@@ -948,7 +990,6 @@ internal class ScreenPresentationSession(
         dismissedHook?.invoke()
         emitDismissedOnce()
         cb?.invoke()
-        onEvent = null
     }
 
     /**
@@ -959,6 +1000,7 @@ internal class ScreenPresentationSession(
         if (!terminalFlag.compareAndSet(false, true)) return
         val cb = onDismissCallback
         onDismissCallback = null
+        val answers = collectedAnswers()
         cancelTimersAndClearState()
         prepared?.dismiss(checkoutDismissReason ?: reason)
         onRegistryRemove(presentationId)
@@ -966,9 +1008,8 @@ internal class ScreenPresentationSession(
         val dismissedHook = onSessionDismissed
         onSessionDismissed = null
         dismissedHook?.invoke()
-        emitDismissedOnce()
+        emitDismissedOnce(answers)
         cb?.invoke()
-        onEvent = null
     }
 
     private fun cancelTimersAndClearState() {
@@ -987,6 +1028,7 @@ internal class ScreenPresentationSession(
         storeActionInFlight.set(false)
         manageSubscriptionsInFlight.set(false)
         clearInFlightButtons()
+        checkoutJob.complete() // Let any existing store call finish.
         actionScope.cancel()
         mainScope.cancel()
         impressionScope.cancel()

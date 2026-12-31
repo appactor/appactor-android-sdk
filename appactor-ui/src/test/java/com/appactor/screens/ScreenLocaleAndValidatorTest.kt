@@ -36,11 +36,24 @@ class ScreenLocaleAndValidatorTest {
         assertEquals(ResolvedScreenLocale("en-US", ScreenTextDirection.LTR), ScreenLocaleResolver.resolve(listOf("en-NZ")))
         assertEquals(ResolvedScreenLocale("ur", ScreenTextDirection.RTL), ScreenLocaleResolver.resolve(listOf("ur")))
         assertEquals(ResolvedScreenLocale("en-US", ScreenTextDirection.LTR), ScreenLocaleResolver.resolve(listOf("xx-YY")))
-        // Distinct store-split variant unavailable falls through to next preferred locale.
-        assertEquals(
-            ResolvedScreenLocale("tr", ScreenTextDirection.LTR),
-            ScreenLocaleResolver.resolve(listOf("en-GB", "tr-TR"), setOf("en-US", "tr")),
-        )
+        assertEquals("zh-Hans", ScreenLocaleResolver.resolve(listOf("zh-Hans-TW")).language)
+        assertEquals("zh-Hant", ScreenLocaleResolver.resolve(listOf("ZH_hant_CN")).language)
+    }
+
+    @Test
+    fun `regional fallbacks take priority over the next preferred language`() {
+        fun resolve(tag: String, vararg available: String) =
+            ScreenLocaleResolver.resolve(listOf(tag, "tr"), available.toSet() + "tr").language
+
+        assertEquals("es-MX", resolve("es_MX", "es-ES", "es-MX"))
+        assertEquals("es-ES", resolve("es-MX", "es-ES"))
+        assertEquals("es-419", resolve("es-419", "es-419", "es-MX", "es-ES"))
+        assertEquals("es-MX", resolve("es-419", "es-ES", "es-MX"))
+        assertEquals("es-ES", resolve("es-419", "es-ES"))
+        assertEquals("fr-FR", resolve("fr-CA", "fr-FR"))
+        assertEquals("pt-BR", resolve("pt-PT", "pt-BR"))
+        assertEquals("en-US", resolve("en-GB", "en-US"))
+        assertEquals("tr", resolve("en-GB", "en-AU"))
     }
 
     @Test

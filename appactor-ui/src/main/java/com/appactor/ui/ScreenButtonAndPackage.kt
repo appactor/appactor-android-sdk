@@ -104,7 +104,7 @@ internal fun RenderButton(
     val onTap = props["onTap"].jsonObj()
     val tapType = onTap?.tapActionType()
     val customNavigation = tapType == "customAction" && onTap?.hasPostActionTarget() == true
-    val waits = props["waits"].jsonBool() == true
+    val waits = props["waits"].jsonBool() ?: true
     val sourceNodeId = props["id"].jsonString()?.takeIf { it.isNotBlank() } ?: nodeKey
     val a11yLabel = props["accessibilityLabel"].jsonString()?.takeIf { it.isNotBlank() }
     val pressScaleTarget = (props["pressScale"].jsonDouble()?.toFloat() ?: 1f).coerceIn(0.94f, 1f)
@@ -134,6 +134,7 @@ internal fun RenderButton(
     }
 
     val effectivePkgKey = onTap?.get("package").jsonString()
+        ?: onTap?.get("packageKey").jsonString()
         ?: packageCtx?.lookupKey
         ?: context.effectiveSelectedPackageKey
     val buttonActionKey = actionBusyKey(tapType, effectivePkgKey, nodeKey)
@@ -247,6 +248,7 @@ internal fun RenderButton(
                 invisibleToUser()
             }
     } else {
+        val strings = ScreenLocalizedStrings.tableFor(context.language)
         Modifier.semantics(mergeDescendants = true) {
             if (a11yLabel != null) contentDescription = a11yLabel
             role = buttonRole
@@ -255,9 +257,9 @@ internal fun RenderButton(
             }
             when {
                 !enabled -> disabled()
-                isThisButtonBusy -> stateDescription = "Loading"
-                pendingGateIssues.isNotEmpty() -> stateDescription = "Complete required inputs to continue"
-                isStoreBlocked -> stateDescription = "Please wait for the current transaction to finish"
+                isThisButtonBusy -> stateDescription = strings.loading
+                pendingGateIssues.isNotEmpty() -> stateDescription = strings.completeRequiredInputs
+                isStoreBlocked -> stateDescription = strings.waitForTransaction
             }
         }
     }

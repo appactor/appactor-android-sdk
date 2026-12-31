@@ -50,6 +50,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
@@ -1505,7 +1506,7 @@ class AppActorUiActionsAndCheckoutTest {
     }
 
     @Test
-    fun `checkout launched from button survives Activity recreation and cancels strictly on dismiss`() = runTest {
+    fun `checkout survives Activity recreation and delivers to the new listeners`() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val purchaseStarted = CompletableDeferred<Unit>()
         val releasePurchase = CompletableDeferred<ScreenPurchaseOutcome>()
@@ -1575,7 +1576,13 @@ class AppActorUiActionsAndCheckoutTest {
             }
             """.trimIndent(),
         )
+        val oldEvents = mutableListOf<ScreenEvent>()
+        val newEvents = mutableListOf<ScreenEvent>()
+        val globalEvents = mutableListOf<ScreenEvent>()
+        var global: (String?, ScreenEvent) -> Unit = { _, event -> oldEvents.add(event) }
         val session = ScreenPresentationSession.local(
+            onEvent = { oldEvents.add(it) },
+            globalEventListener = { global },
             flow = flow,
             checkoutGateway = gateway,
             mainDispatcher = dispatcher,
@@ -1604,54 +1611,73 @@ class AppActorUiActionsAndCheckoutTest {
         assertTrue(session.isStoreBusy)
 
         // Complete purchase after rotation completes.
-        releasePurchase.complete(ScreenPurchaseOutcome.Success("annual", "pro_annual", "GPA.1", setOf("pro")))
+        session.onEvent = { newEvents.add(it) }
+        global = { _, event -> globalEvents.add(event) }
+        val outcome = ScreenPurchaseOutcome.Success("annual", "pro_annual", "GPA.1", setOf("pro"))
+        releasePurchase.complete(outcome)
         runCurrent()
-        assertEquals(ScreenPurchaseOutcome.Success("annual", "pro_annual", "GPA.1", setOf("pro")), session.lastPurchaseOutcome)
+        assertEquals(outcome, session.lastPurchaseOutcome)
+        assertFalse(oldEvents.any { it is ScreenEvent.Purchase })
+        assertEquals(ScreenEvent.Purchase(outcome), newEvents.filterIsInstance<ScreenEvent.Purchase>().single())
+        assertEquals(newEvents, globalEvents)
         assertFalse(session.isStoreBusy)
+    }
 
-        // Terminal dismiss() cancels a newly started checkout coroutine.
-        val secondStarted = CompletableDeferred<Unit>()
-        val neverEnding = CompletableDeferred<ScreenPurchaseOutcome>()
-        var secondCancelled = false
-        val dismissSession = ScreenPresentationSession.local(
-            flow = flow,
-            checkoutGateway = object : ScreenCheckoutGateway {
-                override suspend fun fetchOfferings(
-                    forceRefresh: Boolean,
-                    offeringKey: String?,
-                ): Map<String, ResolvedCheckoutPackage> = mapOf("annual" to pkg)
-
+    @Test
+    fun `store work blocks back and sheet dismissal but delivers to captured listeners after explicit close`() = runTest {
+        val pkg = resolvedPkg("annual", listOf(AppActorPricingPhase("P1Y", "$49.99", 49_990_000L, "USD")))
+        val purchase = ScreenPurchaseOutcome.Success("annual", "pro_annual")
+        val restore = ScreenRestoreOutcome.Success(setOf("pro"))
+        for (type in listOf("purchase", "restore")) {
+            val release = CompletableDeferred<Unit>()
+            val gateway = object : ScreenCheckoutGateway {
+                override suspend fun fetchOfferings(forceRefresh: Boolean, offeringKey: String?) = mapOf("annual" to pkg)
                 override suspend fun purchase(
                     activity: Activity?,
                     resolved: ResolvedCheckoutPackage,
                     expectedPricingPhases: List<AppActorPricingPhase>,
                     screenContext: AppActorScreensScreenContext?,
                 ): ScreenPurchaseOutcome {
-                    secondStarted.complete(Unit)
-                    return try {
-                        neverEnding.await()
-                    } catch (e: kotlinx.coroutines.CancellationException) {
-                        secondCancelled = true
-                        throw e
-                    }
+                    release.await()
+                    return purchase
                 }
-
-                override suspend fun restore(): ScreenRestoreOutcome = ScreenRestoreOutcome.Success()
-            },
-            mainDispatcher = dispatcher,
-            actionDispatcher = dispatcher,
-        )
-        dismissSession.seedResolvedPackages(null, mapOf("annual" to pkg))
-        dismissSession.recordDisplayedPackageTerms(null, "annual", pkg.terms)
-        dismissSession.launchTapAction(
-            buildJsonObject { put("type", "purchase"); put("package", "annual") },
-            sourceNodeId = "cta_buy",
-        )
-        runCurrent()
-        assertTrue(secondStarted.isCompleted)
-        dismissSession.dismiss()
-        runCurrent()
-        assertTrue("Terminal dismiss() must cancel session checkout scope", secondCancelled)
+                override suspend fun restore(): ScreenRestoreOutcome {
+                    release.await()
+                    return restore
+                }
+            }
+            val events = mutableListOf<ScreenEvent>()
+            val global = mutableListOf<ScreenEvent>()
+            var listener: ((String?, ScreenEvent) -> Unit)? = { _, event -> global.add(event) }
+            val flow = twoScreenFlow()
+            val session = ScreenPresentationSession.local(
+                flow = flow.copy(screens = flow.screens + ResolvedScreen(id = "sheet", presentation = "bottomSheet")),
+                checkoutGateway = gateway,
+                mainDispatcher = StandardTestDispatcher(testScheduler),
+                onEvent = { events.add(it) },
+                globalEventListener = { listener },
+            )
+            session.applyNavigationAction(NavigationAction("openSheet", "sheet"))
+            session.seedResolvedPackages(null, mapOf("annual" to pkg))
+            session.recordDisplayedPackageTerms(null, "annual", pkg.terms)
+            session.launchTapAction(buildJsonObject { put("type", type); put("package", "annual") }, type)
+            runCurrent()
+            assertTrue(session.isStoreBusy)
+            session.applyNavigationAction(NavigationAction("back"))
+            session.dismissSheet()
+            assertEquals("sheet", session.navigationState.sheet)
+            assertFalse(session.isDismissed)
+            session.dispatchSyncTapAction(buildJsonObject { put("type", "close") }, "close")
+            assertTrue(session.isDismissed)
+            listener = null
+            release.complete(Unit)
+            runCurrent()
+            val outcome = if (type == "purchase") ScreenEvent.Purchase(purchase) else ScreenEvent.Restore(restore)
+            assertEquals(listOf(ScreenEvent.Dismissed, outcome), events)
+            assertEquals(events, global)
+            assertFalse(session.checkoutScope.isActive)
+            assertNull(session.onEvent)
+        }
     }
 
     @Test
@@ -1722,6 +1748,7 @@ class AppActorUiActionsAndCheckoutTest {
         baseUrl = server.url("/").toString(),
         environment = ScreenEnvironment.PRODUCTION,
         scope = TestScope(StandardTestDispatcher()),
+        allowInsecureLocalhost = true,
     )
 
     private suspend fun funnelSession(
@@ -1748,6 +1775,26 @@ class AppActorUiActionsAndCheckoutTest {
         setLifecycleState(visible = true, backgrounded = false, covered = false)
         onContentRendered()
         assertTrue(hasCommittedImpression)
+    }
+
+    @Test
+    fun `collected answers never enter the telemetry batch`() = runBlocking {
+        val queue = pausedQueue()
+        val session = funnelSession(queue)
+        val events = mutableListOf<ScreenEvent>()
+        session.onEvent = { events.add(it) }
+        session.showFrame()
+        session.setFieldValue("private_answer", "private@example.test")
+        session.dismiss()
+        assertTrue(events.any { it is ScreenEvent.AnswersCollected })
+        queue.flush(force = true)
+        queue.close()
+        val batch = List(server.requestCount) { server.takeRequest() }
+            .single { it.path == "/v1/telemetry/batch" }.body.readUtf8()
+        assertTrue(batch.contains("flow_dismissed"))
+        assertFalse(batch.contains("private@example.test"))
+        assertFalse(batch.contains("private_answer"))
+        assertFalse(batch.contains("answers_collected"))
     }
 
     @Test
@@ -2187,6 +2234,47 @@ class AppActorUiActionsAndCheckoutTest {
     """.trimIndent()
 
     @Test
+    fun `price equivalents use currency precision even when locale defaults differ`() {
+        fun monthly(code: String, language: String, price: Double = 12.345) = AppActorPackage(
+            id = code, productId = code, store = AppActorStore.PlayStore,
+            packageType = AppActorPackageType.Monthly, price = price, currencyCode = code,
+        ).toScreenPackageSummary(code, language = language).pricePerMonthString!!.filter { it.isDigit() || it == '.' }
+
+        assertEquals("12", monthly("JPY", "en-US"))
+        assertEquals("12.345", monthly("KWD", "en-US"))
+        assertEquals("12.00", monthly("USD", "ja-JP", 12.0))
+    }
+
+    @Test
+    fun `prepaid plans neither set the discount baseline nor receive recurring equivalents`() {
+        fun plan(key: String, amount: Long, mode: AppActorRecurrenceMode) = AppActorPackage(
+            id = key, productId = key, lookupKey = key, store = AppActorStore.PlayStore,
+            packageType = AppActorPackageType.Monthly,
+            pricingPhases = listOf(
+                AppActorPricingPhase(
+                    billingPeriod = "P1M", priceAmountMicros = amount * 1_000_000L,
+                    currencyCode = "USD", recurrenceMode = mode, formattedPrice = "$amount USD",
+                ),
+            ),
+        )
+        val offering = AppActorOffering(
+            id = "plans",
+            packages = listOf(
+                plan("high", 100, AppActorRecurrenceMode.NonRecurring),
+                plan("monthly", 10, AppActorRecurrenceMode.InfiniteRecurring),
+                plan("low", 1, AppActorRecurrenceMode.NonRecurring),
+            ),
+        )
+        val mapped = LiveAppActorCheckoutGateway.mapOfferingPackages(offering, null)
+        assertNull(mapped.getValue("monthly").summary.savingsPercent)
+        val prepaid = mapped.getValue("low").summary
+        assertEquals("1 USD", prepaid.priceString)
+        assertNull(prepaid.pricePerMonthString)
+        assertNull(prepaid.savingsPercent)
+        assertNull(prepaid.comparePriceString)
+    }
+
+    @Test
     fun `live offering mapping populates normalized recurring prices savings and renders offer line`() {
         val monthly = AppActorPackage(
             id = "pkg_monthly",
@@ -2397,6 +2485,16 @@ class AppActorUiActionsAndCheckoutTest {
         assertEquals(ScreenActionDeliveryStatus.CONFIRMATION_REQUIRED, secondStandalone.status)
         assertEquals(0, purchaseCalls)
 
+        standaloneSession.dismissPendingPurchase()
+        standaloneSession.selectPackage("monthly")
+        val unavailable = standaloneSession.dispatchTapAction(
+            buildJsonObject { put("type", "purchase"); put("packageKey", "missing") },
+            sourceNodeId = "standalone_cta",
+        )
+        assertEquals(ScreenActionDeliveryStatus.FAILED, unavailable.status)
+        assertEquals("missing", standaloneSession.lastPurchaseOutcome?.packageKey)
+        assertEquals("monthly", standaloneSession.selectedPackageKey)
+
         // (b) After rendered package price changes, Cancel + retry MUST still require confirmation.
         val renderedSession = ScreenPresentationSession.local(
             flow = twoScreenFlow(),
@@ -2405,6 +2503,7 @@ class AppActorUiActionsAndCheckoutTest {
             actionDispatcher = dispatcher,
         )
         renderedSession.seedResolvedPackages(null, mapOf("annual" to initialPkg))
+        renderedSession.selectPackage("monthly")
         renderedSession.recordDisplayedPackageTerms(null, "annual", initialPkg.terms)
         nextRefreshed = higherPkg
         val change1 = renderedSession.dispatchTapAction(
@@ -2412,11 +2511,13 @@ class AppActorUiActionsAndCheckoutTest {
             sourceNodeId = "buy",
         )
         assertEquals(ScreenActionDeliveryStatus.CONFIRMATION_REQUIRED, change1.status)
+        assertEquals("monthly", renderedSession.selectedPackageKey)
         assertEquals("$49.99", renderedSession.pendingPriceConfirmation!!.displayedTerms?.formattedPrice)
         assertEquals("$59.99", renderedSession.pendingPriceConfirmation!!.refreshedTerms.formattedPrice)
         assertEquals(0, purchaseCalls)
 
         renderedSession.dismissPendingPurchase()
+        assertEquals("monthly", renderedSession.selectedPackageKey)
         // Catalog MUST remain at initialPkg until user confirms.
         assertEquals("$49.99", renderedSession.packageSummary(null, "annual")?.priceString)
         val change2 = renderedSession.dispatchTapAction(
@@ -2431,6 +2532,7 @@ class AppActorUiActionsAndCheckoutTest {
         runCurrent()
         assertEquals(1, purchaseCalls)
         assertEquals("$59.99", renderedSession.packageSummary(null, "annual")?.priceString)
+        assertEquals("monthly", renderedSession.selectedPackageKey)
     }
 
     @Test
@@ -3475,6 +3577,19 @@ class AppActorUiActionsAndCheckoutTest {
             session.dismiss()
             controller.pause().stop().destroy()
         }
+    }
+
+    @Test
+    fun `manageSubscriptions falls back to the host event when the opener throws`() = runTest {
+        val registry = ScreenActionRegistry()
+        registry.registerUrlOpener { _, _, _ -> error("no browser") }
+        val events = mutableListOf<ScreenEvent>()
+        val session = ScreenPresentationSession.local(
+            flow = twoScreenFlow(), actionRegistry = registry, onEvent = { events.add(it) },
+        )
+        val result = session.dispatchTapAction(buildJsonObject { put("type", "manageSubscriptions") }, "manage")
+        assertEquals(ScreenActionDeliveryStatus.COMPLETED, result.status)
+        assertEquals(listOf(ScreenEvent.ManageSubscriptionsRequested), events)
     }
 
     @Test

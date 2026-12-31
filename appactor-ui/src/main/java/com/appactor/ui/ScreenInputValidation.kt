@@ -265,10 +265,11 @@ internal object ScreenInputMath {
             .mapNotNull { it.properties["value"].jsonString() }
 
     fun choiceDefaultsOf(groupNode: ScreenNode): List<String> =
-        groupNode.properties["default"]
-            .jsonArr()
-            ?.mapNotNull { it.jsonString() }
-            .orEmpty()
+        groupNode.properties["default"].jsonArr()?.mapNotNull { it.jsonString() }
+            ?: groupNode.children.mapNotNull { child ->
+                if (child.type != "Choice" || child.properties["selectedByDefault"].jsonBool() != true) return@mapNotNull null
+                child.properties["value"].jsonString()?.takeIf { it.isNotEmpty() }
+            }
 
     /**
      * Resolves drawn selection strictly filtered against current option [validValues].

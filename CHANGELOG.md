@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.16
+
+- Limited carousel composition to adjacent pages, released hidden video players, and shared one motion observer per flow.
+- Fixed currency precision, prepaid plan comparisons, regional language fallback, and localized TalkBack labels.
+- Fixed repeated embedded loads, offscreen back handling and countdown actions, and full-screen Activity opacity.
+
 ## 0.1.14
 
 - Play purchases now report a null transaction ID when the order ID is missing or blank. The purchase token remains the original transaction ID.
