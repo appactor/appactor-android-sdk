@@ -747,20 +747,37 @@ class AppActorUiActionsAndCheckoutTest {
     }
 
     @Test
-    fun `checkout failures keep the resolved package product and SDK error codes`() = runTest {
-        val pkg = resolvedPkg("annual", listOf(AppActorPricingPhase("P1Y", "$49.99", 49_990_000L, "USD"))).copy(
-            appActorPackage = AppActorPackage(id = "pkg", store = AppActorStore.PlayStore, productId = "pro_annual"),
+    fun `checkout prefers the Play SKU when purchase info is missing`() = runTest {
+        val base = resolvedPkg("annual", listOf(AppActorPricingPhase("P1Y", "$49.99", 49_990_000L, "USD")))
+        val product = AppActorPackage(
+            id = "pkg",
+            store = AppActorStore.PlayStore,
+            productId = "logical_annual",
+            storeProductId = "pro_annual",
         )
+        val pkg = base.copy(appActorPackage = product, terms = base.terms.copy(storeProductId = "terms_sku"))
+        fun map(result: AppActorPurchaseResult) =
+            LiveAppActorCheckoutGateway.mapPurchaseResult(result, pkg.lookupKey, pkg.productId)
+
+        assertEquals(ScreenPurchaseOutcome.Queued("annual", "pro_annual"), map(AppActorPurchaseResult.Queued()))
+        assertEquals(ScreenPurchaseOutcome.Pending("annual", "pro_annual"), map(AppActorPurchaseResult.Pending))
+        assertEquals(ScreenPurchaseOutcome.Cancelled("annual", "pro_annual"), map(AppActorPurchaseResult.Cancelled))
+
+        val noSku = product.copy(storeProductId = " ")
+        assertEquals("logical_annual", pkg.copy(appActorPackage = noSku).productId)
+        assertEquals("terms_sku", pkg.copy(appActorPackage = noSku.copy(productId = " ")).productId)
+        assertEquals("terms_sku", pkg.copy(appActorPackage = null).productId)
+
         val failed = LiveAppActorCheckoutGateway.purchase(null, pkg, emptyList(), null)
         assertEquals("annual", failed.packageKey)
         assertEquals("pro_annual", failed.productId)
         assertTrue(failed is ScreenPurchaseOutcome.Failed)
         val error = AppActorError.Network("offline")
         assertEquals(
-            ScreenPurchaseOutcome.Failed("annual", "pro_annual", "offline", "Network"),
+            ScreenPurchaseOutcome.Failed("annual", "pro_annual", "offline", "NETWORK"),
             pkg.purchaseFailure(error.message, error),
         )
-        assertEquals(ScreenRestoreOutcome.Failed("offline", "Network"), error.toRestoreFailure())
+        assertEquals(ScreenRestoreOutcome.Failed("offline", "NETWORK"), error.toRestoreFailure())
     }
 
     @Test
@@ -808,7 +825,7 @@ class AppActorUiActionsAndCheckoutTest {
             ScreenPurchaseOutcome.Queued("annual", "pro_annual"),
             ScreenPurchaseOutcome.Pending("annual", "pro_annual"),
             ScreenPurchaseOutcome.Cancelled("annual", "pro_annual"),
-            ScreenPurchaseOutcome.Failed("annual", "pro_annual", "Network down", "Network"),
+            ScreenPurchaseOutcome.Failed("annual", "pro_annual", "Network down", "NETWORK"),
         ).forEach { expected ->
             nextOutcome = expected
             session.dispatchTapAction(
@@ -3360,12 +3377,14 @@ class AppActorUiActionsAndCheckoutTest {
     }
 
     @Test
-    fun `AppActorError toWireCode returns deterministic non-minified wire codes`() {
-        assertEquals("PurchaseAlreadyInProgress", AppActorError.PurchaseAlreadyInProgress.toWireCode())
-        assertEquals("InvalidOffer", AppActorError.InvalidOffer("bad").toWireCode())
-        assertEquals("SignatureTimestampOutOfRange", AppActorError.SignatureTimestampOutOfRange("skew").toWireCode())
-        assertEquals("Server", AppActorError.Server("err", statusCode = 500).toWireCode())
-        assertEquals("Network", AppActorError.Network("offline").toWireCode())
+    fun `AppActorError toWireCode uses canonical bridge codes`() {
+        assertEquals("PURCHASE_FAILED", AppActorError.PurchaseFailed("declined").toWireCode())
+        assertEquals("VALIDATION", AppActorError.InvalidConfiguration("invalid").toWireCode())
+        assertEquals("PURCHASE_ALREADY_IN_PROGRESS", AppActorError.PurchaseAlreadyInProgress.toWireCode())
+        assertEquals("INVALID_OFFER", AppActorError.InvalidOffer("bad").toWireCode())
+        assertEquals("SIGNATURE_VERIFICATION_FAILED", AppActorError.SignatureTimestampOutOfRange("skew").toWireCode())
+        assertEquals("SERVER", AppActorError.Server("err", statusCode = 500).toWireCode())
+        assertEquals("NETWORK", AppActorError.Network("offline").toWireCode())
     }
 
     private fun measureAndLayout(controller: org.robolectric.android.controller.ActivityController<ComponentActivity>) {

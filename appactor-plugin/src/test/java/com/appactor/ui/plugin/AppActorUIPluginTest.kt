@@ -671,16 +671,16 @@ class AppActorUIPluginTest {
                 """{"presentation_id":"p1","type":"purchase","outcome":"pending","package_key":"annual","product_id":"sku","transaction_id":null,"active_entitlement_keys":null,"code":null,"message":null}""",
             ScreenEvent.Purchase(ScreenPurchaseOutcome.Cancelled("annual", "sku")) to
                 """{"presentation_id":"p1","type":"purchase","outcome":"cancelled","package_key":"annual","product_id":"sku","transaction_id":null,"active_entitlement_keys":null,"code":null,"message":null}""",
-            ScreenEvent.Purchase(ScreenPurchaseOutcome.Failed("annual", "sku", "declined", "PurchaseFailed")) to
-                """{"presentation_id":"p1","type":"purchase","outcome":"failed","package_key":"annual","product_id":"sku","transaction_id":null,"active_entitlement_keys":null,"code":"PurchaseFailed","message":"declined"}""",
+            ScreenEvent.Purchase(ScreenPurchaseOutcome.Failed("annual", "sku", "declined", "PURCHASE_FAILED")) to
+                """{"presentation_id":"p1","type":"purchase","outcome":"failed","package_key":"annual","product_id":"sku","transaction_id":null,"active_entitlement_keys":null,"code":"PURCHASE_FAILED","message":"declined"}""",
             ScreenEvent.Purchase(ScreenPurchaseOutcome.Failed("annual", null, "unavailable")) to
                 """{"presentation_id":"p1","type":"purchase","outcome":"failed","package_key":"annual","product_id":null,"transaction_id":null,"active_entitlement_keys":null,"code":null,"message":"unavailable"}""",
             ScreenEvent.Restore(ScreenRestoreOutcome.Success(setOf("pro", "ads"))) to
                 """{"presentation_id":"p1","type":"restore","outcome":"success","active_entitlement_count":2,"active_entitlement_keys":["ads","pro"],"code":null,"message":null}""",
             ScreenEvent.Restore(ScreenRestoreOutcome.Success(emptySet())) to
                 """{"presentation_id":"p1","type":"restore","outcome":"success","active_entitlement_count":0,"active_entitlement_keys":[],"code":null,"message":null}""",
-            ScreenEvent.Restore(ScreenRestoreOutcome.Failed("offline", "Network")) to
-                """{"presentation_id":"p1","type":"restore","outcome":"failed","active_entitlement_count":null,"active_entitlement_keys":null,"code":"Network","message":"offline"}""",
+            ScreenEvent.Restore(ScreenRestoreOutcome.Failed("offline", "NETWORK")) to
+                """{"presentation_id":"p1","type":"restore","outcome":"failed","active_entitlement_count":null,"active_entitlement_keys":null,"code":"NETWORK","message":"offline"}""",
             ScreenEvent.Restore(ScreenRestoreOutcome.Failed("offline")) to
                 """{"presentation_id":"p1","type":"restore","outcome":"failed","active_entitlement_count":null,"active_entitlement_keys":null,"code":null,"message":"offline"}""",
             ScreenEvent.CustomAction("login_tapped", "home") to

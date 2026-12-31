@@ -831,7 +831,7 @@ class AppActorUiPublicSurfaceTest {
         for (outcome in listOf(
             ScreenPurchaseOutcome.Pending("annual", "pro_annual"),
             ScreenPurchaseOutcome.Cancelled("annual", "pro_annual"),
-            ScreenPurchaseOutcome.Failed("annual", "pro_annual", "declined", "PurchaseFailed"),
+            ScreenPurchaseOutcome.Failed("annual", "pro_annual", "declined", "PURCHASE_FAILED"),
         )) {
             val session = createSession(dismissOnPurchase = true, purchaseOutcome = outcome)
             session.dispatchTapAction(
@@ -840,7 +840,7 @@ class AppActorUiPublicSurfaceTest {
             )
             assertFalse("Expected session to stay open for $outcome", session.isDismissed)
         }
-        for (outcome in listOf(ScreenRestoreOutcome.Success(emptySet()), ScreenRestoreOutcome.Failed("offline", "Network"))) {
+        for (outcome in listOf(ScreenRestoreOutcome.Success(emptySet()), ScreenRestoreOutcome.Failed("offline", "NETWORK"))) {
             val events = mutableListOf<ScreenEvent>()
             val session = createSession(dismissOnPurchase = true, restoreOutcome = outcome) { events.add(it) }
             session.dispatchTapAction(buildJsonObject { put("type", "restore") }, sourceNodeId = "restore")

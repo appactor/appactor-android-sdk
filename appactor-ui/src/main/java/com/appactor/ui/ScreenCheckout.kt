@@ -2,6 +2,7 @@ package com.appactor.ui
 
 import android.app.Activity
 import com.appactor.android.api.AppActor
+import com.appactor.android.models.AppActorBridgeError
 import com.appactor.android.models.AppActorError
 import com.appactor.android.models.AppActorOffering
 import com.appactor.android.models.AppActorPackage
@@ -133,7 +134,10 @@ internal data class ResolvedCheckoutPackage(
     val appActorPackage: AppActorPackage? = null,
     val expectedPricingPhases: List<AppActorPricingPhase> = emptyList(),
 ) {
-    val productId: String? get() = appActorPackage?.productId ?: terms.storeProductId
+    val productId: String?
+        get() = appActorPackage?.storeProductId?.takeIf { it.isNotBlank() }
+            ?: appActorPackage?.productId?.takeIf { it.isNotBlank() }
+            ?: terms.storeProductId
 
     fun purchaseFailure(message: String, cause: Throwable? = null): ScreenPurchaseOutcome.Failed =
         ScreenPurchaseOutcome.Failed(lookupKey, productId, message, (cause as? AppActorError)?.toWireCode())
@@ -223,7 +227,7 @@ internal object LiveAppActorCheckoutGateway : ScreenCheckoutGateway {
                     appActorPackage = pkgToBuy,
                 )
             }
-            mapPurchaseResult(result, resolved.lookupKey, pkgToBuy.productId)
+            mapPurchaseResult(result, resolved.lookupKey, resolved.productId)
         } catch (e: CancellationException) {
             throw e
         } catch (t: Throwable) {
@@ -373,33 +377,7 @@ internal fun AppActorPackage.toScreenPackageTerms(lookupKey: String): ScreenPack
     )
 }
 
-/**
- * Exhaustive R8-safe wire-code mapper for [AppActorError]. Never relies on `simpleName` reflection.
- */
-internal fun AppActorError.toWireCode(): String = when (this) {
-    AppActorError.NotConfigured -> "NotConfigured"
-    AppActorError.AlreadyConfigured -> "AlreadyConfigured"
-    is AppActorError.InvalidConfiguration -> "InvalidConfiguration"
-    is AppActorError.Network -> "Network"
-    is AppActorError.Server -> "Server"
-    is AppActorError.PurchaseFailed -> "PurchaseFailed"
-    is AppActorError.ReceiptPostFailed -> "ReceiptPostFailed"
-    is AppActorError.Decoding -> "Decoding"
-    is AppActorError.StoreProductsMissing -> "StoreProductsMissing"
-    is AppActorError.CustomerNotFound -> "CustomerNotFound"
-    is AppActorError.ReceiptQueuedForRetry -> "ReceiptQueuedForRetry"
-    AppActorError.PurchaseAlreadyInProgress -> "PurchaseAlreadyInProgress"
-    is AppActorError.ProductNotAvailable -> "ProductNotAvailable"
-    is AppActorError.InvalidOffer -> "InvalidOffer"
-    is AppActorError.PurchaseIneligible -> "PurchaseIneligible"
-    is AppActorError.SignatureVerificationFailed -> "SignatureVerificationFailed"
-    is AppActorError.SignatureTimestampOutOfRange -> "SignatureTimestampOutOfRange"
-    is AppActorError.SignatureMissing -> "SignatureMissing"
-    is AppActorError.NonceMismatch -> "NonceMismatch"
-    is AppActorError.IntermediateCertInvalid -> "IntermediateCertInvalid"
-    is AppActorError.IntermediateKeyExpired -> "IntermediateKeyExpired"
-    is AppActorError.Unknown -> "Unknown"
-}
+internal fun AppActorError.toWireCode(): String = AppActorBridgeError.from(this).code
 
 internal fun AppActorPackage.toScreenPackageSummary(
     lookupKey: String,
