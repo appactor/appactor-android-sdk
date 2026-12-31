@@ -268,7 +268,7 @@ internal fun AppActorScreenContent(
 
     val canGoBack = activeSession != null &&
         !activeSession.isDismissed &&
-        (activeSession.navigationState.stack.size > 1 || activeSession.navigationState.sheet != null)
+        (activeSession.isStoreBusy || activeSession.navigationState.stack.size > 1 || activeSession.navigationState.sheet != null)
     BackHandler(enabled = canGoBack) {
         activeSession?.applyNavigationAction(NavigationAction(type = "back"))
     }
