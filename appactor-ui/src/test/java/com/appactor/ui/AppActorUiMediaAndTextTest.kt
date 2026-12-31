@@ -505,7 +505,7 @@ class AppActorUiMediaAndTextTest {
     }
 
     @Test
-    fun `reduce motion suppresses video player creation so only poster renders`() {
+    fun `reduce motion suppresses video player creation`() {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
         Settings.Global.putFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 0f)
         assertTrue(isReduceMotionEnabled(context))
@@ -856,7 +856,7 @@ class AppActorUiMediaAndTextTest {
     }
 
     @Test
-    fun `stretch preserves image bounds and announces image and video poster labels once`() {
+    fun `stretch preserves image bounds and announces image and video labels once`() {
         val appContext = ApplicationProvider.getApplicationContext<android.content.Context>()
         AppActorUI.configureForTesting(context = appContext, allowInsecureLocalhost = true)
         val loader = ScreenImageLoader.shared(appContext, allowInsecureLocalhost = true)

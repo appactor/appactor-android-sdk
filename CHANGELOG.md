@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.17
+
+- Prioritize media for the first two screens or carousel pages during preload and presentation. Start up to three videos in parallel and continue later downloads in the background.
+- Respect carousel state and explicit navigation targets, skip poster requests, and share image transfers across sizes.
+- Discard stale previews after a reset, including previews waiting for a cache write.
+
 ## 0.1.16
 
 - Limited carousel composition to adjacent pages, released hidden video players, and shared one motion observer per flow.

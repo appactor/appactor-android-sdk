@@ -163,7 +163,6 @@ class AppActorUiMediaPreloadAndCacheTest {
                 "https://cdn.example.com/header-logo.png",
                 "https://cdn.example.com/bg.webp",
                 "https://cdn.example.com/bg-legacy.jpg",
-                "https://cdn.example.com/hero-poster.jpg",
                 "https://cdn.example.com/seq-frame.png",
                 "https://cdn.example.com/footer-badge.png",
             ),
@@ -173,7 +172,7 @@ class AppActorUiMediaPreloadAndCacheTest {
     }
 
     @Test
-    fun `video cache stores valid mp4, hits disk, enforces pinned LRU, rejects bad payloads, and caps downloads at 2`() = runBlocking {
+    fun `video cache stores valid mp4, hits disk, enforces pinned LRU, rejects bad payloads, and deduplicates concurrent requests`() = runBlocking {
         val validMp4Small = makeFakeMp4(totalBytes = 400)
         val validMp4Large = makeFakeMp4(totalBytes = 900)
         val activeDownloads = AtomicInteger(0)
@@ -237,7 +236,7 @@ class AppActorUiMediaPreloadAndCacheTest {
         val urlB = "$baseUrl/b.mp4"
         val urlC = "$baseUrl/c.mp4"
 
-        // Concurrent requests: 2 for urlA (deduplicated) + 1 for urlB (runs in parallel with 2-slot cap).
+        // Concurrent requests: 2 for urlA (deduplicated) + 1 for urlB.
         val results = listOf(
             async(Dispatchers.Default) { cache.prefetch(urlA) },
             async(Dispatchers.Default) { cache.prefetch(urlA) },
@@ -365,7 +364,7 @@ class AppActorUiMediaPreloadAndCacheTest {
             }
         """.trimIndent().encodeToByteArray()
 
-        // Reduce motion skips video completely while still warming images/poster with max concurrency 6.
+        // Reduce motion skips video completely while still warming images with max concurrency 6.
         ScreenMediaPreloader.warmEntryScreenMedia(
             packBytes = packBytes,
             imageLoader = imageLoader,
@@ -379,7 +378,7 @@ class AppActorUiMediaPreloadAndCacheTest {
             "Expected image prefetch concurrency in 1..6, got ${maxImageConcurrency.get()}",
             maxImageConcurrency.get() in 1..6,
         )
-        assertNotNull(imageLoader.load("$baseUrl/poster.png", 0, 0))
+        assertNull(imageLoader.cachedSync("$baseUrl/poster.png"))
 
         // Invalid pack bytes are swallowed cleanly.
         ScreenMediaPreloader.warmEntryScreenMedia(
@@ -427,6 +426,7 @@ class AppActorUiMediaPreloadAndCacheTest {
 
         val cache = ScreenVideoCache(
             cacheDir = File(tempDir, "cancel_slot_videos"),
+            maxConcurrentDownloads = 2,
             httpClient = ScreenVideoCache.createVideoOkHttpClient(allowInsecureLocalhost = true),
             allowInsecureLocalhost = true,
         )
@@ -583,7 +583,7 @@ class AppActorUiMediaPreloadAndCacheTest {
     }
 
     @Test
-    fun `warmPriorityFlow uses 2-slot sliding window, returns after entry images and first 2 videos, and warms tail`() = runBlocking {
+    fun `warmPriorityFlow uses 3-slot sliding window, returns after entry images and first 2 videos, and warms tail`() = runBlocking {
         val pngBytes = byteArrayOf(
             0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
             0x00, 0x00, 0x00, 0x0D,
@@ -596,8 +596,6 @@ class AppActorUiMediaPreloadAndCacheTest {
         val releaseV2 = CountDownLatch(1)
         val releaseTail = CountDownLatch(1)
         val trailingImageStarted = AtomicBoolean(false)
-        val entryImageFinished = AtomicBoolean(false)
-        val trailingAfterEntry = AtomicBoolean(true)
 
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
@@ -622,12 +620,10 @@ class AppActorUiMediaPreloadAndCacheTest {
                 }
                 "/entry.png" -> {
                     Thread.sleep(60)
-                    entryImageFinished.set(true)
                     MockResponse().setResponseCode(200).setHeader("Content-Type", "image/png").setBody(Buffer().write(pngBytes))
                 }
                 "/trailing.png" -> {
                     trailingImageStarted.set(true)
-                    if (!entryImageFinished.get()) trailingAfterEntry.set(false)
                     MockResponse().setResponseCode(200).setHeader("Content-Type", "image/png").setBody(Buffer().write(pngBytes))
                 }
                 else -> MockResponse().setResponseCode(404)
@@ -644,7 +640,6 @@ class AppActorUiMediaPreloadAndCacheTest {
             cacheDir = File(tempDir, "sliding_window_videos"),
             httpClient = ScreenVideoCache.createVideoOkHttpClient(allowInsecureLocalhost = true),
             allowInsecureLocalhost = true,
-            maxConcurrentDownloads = 2,
         )
 
         val packBytes = """
@@ -665,7 +660,13 @@ class AppActorUiMediaPreloadAndCacheTest {
                     "type": "Stack",
                     "children": [
                       { "type": "Image", "source": "$baseUrl/entry.png" },
-                      { "type": "Video", "source": "$baseUrl/v1.mp4" },
+                      { "type": "Video", "source": "$baseUrl/v1.mp4" }
+                    ]
+                  }
+                },
+                {
+                  "type": "Screen", "id": "middle",
+                  "body": { "type": "Stack", "children": [
                       { "type": "Video", "source": "$baseUrl/v2.mp4" }
                     ]
                   }
@@ -706,8 +707,8 @@ class AppActorUiMediaPreloadAndCacheTest {
             assertFalse("Expected foreground await to wait for V1 and V2", foreground.isCompleted)
 
             // Release V1 while V2 stays blocked; V3 must immediately start in the freed slot.
+            assertTrue("Third video starts while V1 and V2 are held", v3Started.await(2, TimeUnit.SECONDS))
             releaseV1.countDown()
-            assertTrue("Expected V3 to slide into V1's slot while V2 is still running", v3Started.await(2, TimeUnit.SECONDS))
             assertFalse("Expected foreground await to still wait for V2", foreground.isCompleted)
 
             // Release V2 while V3/V4/V5 remain blocked; foreground await must return promptly.
@@ -720,7 +721,6 @@ class AppActorUiMediaPreloadAndCacheTest {
             withTimeoutOrNull(3_000L) { continuationJob.join() }
             assertTrue("Expected continuation Job to finish cleanly", continuationJob.isCompleted)
             assertTrue(trailingImageStarted.get())
-            assertTrue("Expected trailing images to wait for entry images", trailingAfterEntry.get())
             for (idx in 1..5) {
                 assertNotNull("Expected v$idx.mp4 cached", videoCache.cachedFile("$baseUrl/v$idx.mp4"))
             }
@@ -1200,7 +1200,7 @@ class AppActorUiMediaPreloadAndCacheTest {
     }
 
     @Test
-    fun `extractFlowMedia orders firstPaint, orderedRemaining, and videos by screen and carousel defaultPage`() {
+    fun `extractFlowMedia orders firstPaint, orderedRemaining, and videos by screen and carousel stateVar`() {
         val flowJson = """
             {
               "type": "Flow",
@@ -1211,6 +1211,7 @@ class AppActorUiMediaPreloadAndCacheTest {
               "language": "en",
               "direction": "ltr",
               "entry": "s0",
+              "state": [{ "name": "page", "type": "number", "default": 1 }],
               "screens": [
                 {
                   "type": "Screen",
@@ -1222,7 +1223,7 @@ class AppActorUiMediaPreloadAndCacheTest {
                       { "type": "Image", "source": "https://cdn.example.com/s0-logo.png" },
                       {
                         "type": "Carousel",
-                        "defaultPage": 1,
+                        "stateVar": "page",
                         "children": [
                           { "type": "Page", "child": { "type": "Image", "source": "https://cdn.example.com/c-p0.png" } },
                           {
@@ -1281,8 +1282,8 @@ class AppActorUiMediaPreloadAndCacheTest {
         )
         assertEquals(
             listOf(
-                "https://cdn.example.com/c-p0.png",
                 "https://cdn.example.com/c-p2.png",
+                "https://cdn.example.com/c-p0.png",
             ),
             plan.entrySecondaryImageUrls,
         )
@@ -1295,13 +1296,17 @@ class AppActorUiMediaPreloadAndCacheTest {
         )
         assertEquals(
             listOf(
-                "https://cdn.example.com/c-p0.png",
                 "https://cdn.example.com/c-p2.png",
+                "https://cdn.example.com/c-p0.png",
                 "https://cdn.example.com/s1.png",
                 "https://cdn.example.com/s2.png",
             ),
             plan.orderedRemainingImageUrls,
         )
+        val stringDefault = ResolvedFlowDecoder.decode(flowJson.replace("\"default\": 1", "\"default\": \"1\""))
+        assertEquals(plan, ScreenMediaPreloader.extractFlowMedia(stringDefault))
+        assertEquals(4, plan.priorityImages)
+        assertEquals(1, plan.priorityVideos)
         assertEquals(plan.firstPaintImageUrls + plan.entrySecondaryImageUrls, plan.entryImageUrls)
         assertEquals(
             listOf(
@@ -1314,193 +1319,104 @@ class AppActorUiMediaPreloadAndCacheTest {
     }
 
     @Test
-    fun `warmPriorityFlow and warmFlowAllMedia gate Phase 2 dual ordered lanes behind firstPaintImageUrls`() = runBlocking {
-        val pngBytes = byteArrayOf(
-            0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
-            0x00, 0x00, 0x00, 0x0D,
-        )
-        val validMp4 = makeFakeMp4(totalBytes = 128)
-        val events = Collections.synchronizedList(ArrayList<String>())
-        val firstPaintStarted = CountDownLatch(2)
-        val releaseFirstPaint = CountDownLatch(1)
-        val phase2ImageStarted = CountDownLatch(2)
-        val phase2VideoStarted = CountDownLatch(1)
+    fun `an explicit navigation target takes priority over an unrelated second screen`() {
+        val flow = ResolvedFlowDecoder.decode("""
+            {"type":"Flow","schemaVersion":"1.0","compilerDigest":"test","minSdkVersion":"0.0.1",
+             "id":"route","language":"en","direction":"ltr","entry":"intro","screens":[
+                {"type":"Screen","id":"intro","autoNavigate":{"afterMs":1000,
+                    "action":{"type":"navigate","screen":"next"}}},
+                {"type":"Screen","id":"paywall","body":{"type":"Video","source":"$baseUrl/later.mp4"}},
+                {"type":"Screen","id":"next","body":{"type":"Image","source":"$baseUrl/next.png"}}
+             ]}
+        """.trimIndent())
+        val plan = ScreenMediaPreloader.extractFlowMedia(flow, allowInsecureLocalhost = true)
+        assertEquals(listOf("$baseUrl/next.png"), plan.trailingImageUrls)
+        assertEquals(1, plan.priorityImages)
+        assertEquals(0, plan.priorityVideos)
+        assertEquals(listOf("$baseUrl/later.mp4"), plan.videoUrls)
+    }
 
+    @Test
+    fun `carousel waits for two images but not the paywall video or third image and skips poster`() = runBlocking {
+        val releasePages = CountDownLatch(1)
+        val releaseVideo = CountDownLatch(1)
+        val png = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 13, 10, 26, 10, 0, 0, 0, 13)
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
-                val path = request.path.orEmpty()
-                events.add("start:$path")
-                when (path) {
-                    "/s0-bg.png", "/s0-p0.png" -> {
-                        firstPaintStarted.countDown()
-                        releaseFirstPaint.await(10, TimeUnit.SECONDS)
-                    }
-                    "/s0-p1.png", "/s1.png" -> phase2ImageStarted.countDown()
-                    "/s1.mp4" -> phase2VideoStarted.countDown()
+                if (request.path == "/tail.mp4") {
+                    releaseVideo.await(6, TimeUnit.SECONDS)
+                    return MockResponse().setHeader("Content-Type", "video/mp4")
+                        .setBody(Buffer().write(makeFakeMp4(512)))
                 }
-                events.add("end:$path")
-                return if (path.endsWith(".mp4")) {
-                    MockResponse().setResponseCode(200).setHeader("Content-Type", "video/mp4").setBody(Buffer().write(validMp4))
-                } else {
-                    MockResponse().setResponseCode(200).setHeader("Content-Type", "image/png").setBody(Buffer().write(pngBytes))
-                }
+                releasePages.await(6, TimeUnit.SECONDS)
+                return MockResponse().setHeader("Content-Type", "image/png").setBody(Buffer().write(png))
             }
         }
-
-        val fakeBitmap = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888)
-        val imageLoaderA = ScreenImageLoader(
-            httpClient = OkHttpClient(),
-            allowInsecureLocalhost = true,
-            bitmapDecoder = { _, _, _ -> fakeBitmap },
-        )
-        val videoCacheA = ScreenVideoCache(
-            cacheDir = File(tempDir, "phase2_videos_a"),
-            httpClient = ScreenVideoCache.createVideoOkHttpClient(allowInsecureLocalhost = true),
-            allowInsecureLocalhost = true,
-        )
-
-        val flow = ResolvedFlowDecoder.decode(
-            """
-            {
-              "type": "Flow",
-              "schemaVersion": "1.0",
-              "compilerDigest": "test",
-              "minSdkVersion": "0.0.1",
-              "id": "two_phase_priority_flow",
-              "language": "en",
-              "direction": "ltr",
-              "entry": "s0",
-              "screens": [
-                {
-                  "type": "Screen",
-                  "id": "s0",
-                  "body": {
-                    "type": "Stack",
-                    "backgroundImage": "$baseUrl/s0-bg.png",
-                    "children": [
-                      {
-                        "type": "Carousel",
-                        "children": [
-                          { "type": "Page", "child": { "type": "Image", "source": "$baseUrl/s0-p0.png" } },
-                          { "type": "Page", "child": { "type": "Image", "source": "$baseUrl/s0-p1.png" } }
-                        ]
-                      }
-                    ]
-                  }
-                },
-                {
-                  "type": "Screen",
-                  "id": "s1",
-                  "body": {
-                    "type": "Stack",
-                    "children": [
-                      { "type": "Image", "source": "$baseUrl/s1.png" },
-                      { "type": "Video", "source": "$baseUrl/s1.mp4" }
-                    ]
-                  }
-                }
-              ]
-            }
-            """.trimIndent(),
-        )
-
-        val continuationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-        val p0Started = CountDownLatch(1)
-        val releaseP0 = CountDownLatch(1)
-        val allPhase2Started = CountDownLatch(2)
+        val pages = (0..2).joinToString(",") { i ->
+            """{"type":"Page","child":{"type":"Image","source":"$baseUrl/p$i.png"}}"""
+        }
+        val flow = ResolvedFlowDecoder.decode("""
+            {"type":"Flow","schemaVersion":"1.0","compilerDigest":"test","minSdkVersion":"0.0.1",
+             "id":"order","language":"en","direction":"ltr","entry":"onboard","screens":[
+                {"type":"Screen","id":"onboard","body":{"type":"ScreenBody",
+                 "child":{"type":"Carousel","children":[$pages]}}},
+                {"type":"Screen","id":"paywall","body":{"type":"ScreenBody",
+                 "child":{"type":"Video","source":"$baseUrl/tail.mp4","poster":"$baseUrl/poster.png"}}}
+             ]}
+        """.trimIndent())
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val loader = ScreenImageLoader(OkHttpClient(), allowInsecureLocalhost = true,
+            bitmapDecoder = { _, _, _ -> Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888) })
+        val cache = ScreenVideoCache(File(tempDir, "mixed"), ScreenVideoCache.createVideoOkHttpClient(true), true)
         try {
-            val warmJob = async(Dispatchers.Default) {
-                ScreenMediaPreloader.warmPriorityFlow(
-                    flow = flow,
-                    imageLoader = imageLoaderA,
-                    videoCache = videoCacheA,
-                    reduceMotion = false,
-                    allowInsecureLocalhost = true,
-                    budgetMs = 5_000L,
-                    continuationScope = continuationScope,
-                )
+            val pending = async(Dispatchers.Default) {
+                ScreenMediaPreloader.warmPriorityFlow(flow, loader, cache, false, true, 5_000L, scope)
             }
-            assertTrue(firstPaintStarted.await(2, TimeUnit.SECONDS))
-            Thread.sleep(60)
-            synchronized(events) {
-                assertFalse(events.any { it == "start:/s0-p1.png" || it == "start:/s1.png" || it == "start:/s1.mp4" })
-            }
-
-            releaseFirstPaint.countDown()
-            assertTrue(phase2ImageStarted.await(2, TimeUnit.SECONDS))
-            assertTrue(phase2VideoStarted.await(2, TimeUnit.SECONDS))
-            val cont = withTimeoutOrNull(2_000L) { warmJob.await() }
-            withTimeoutOrNull(2_000L) { cont?.join() }
-
-            synchronized(events) {
-                assertTrue(events.indexOf("end:/s0-bg.png") < events.indexOf("start:/s0-p1.png"))
-                assertTrue(events.indexOf("end:/s0-p0.png") < events.indexOf("start:/s0-p1.png"))
-                assertTrue(events.indexOf("end:/s0-bg.png") < events.indexOf("start:/s1.mp4"))
-                assertTrue(events.indexOf("end:/s0-p0.png") < events.indexOf("start:/s1.mp4"))
-            }
-
-            // warmFlowAllMedia enforces the same Phase 1 gate before dual Phase 2 lanes start.
-            val allEvents = Collections.synchronizedList(ArrayList<String>())
-            server.dispatcher = object : Dispatcher() {
-                override fun dispatch(request: RecordedRequest): MockResponse {
-                    val path = request.path.orEmpty()
-                    allEvents.add("start:$path")
-                    when (path) {
-                        "/s0-p0.png" -> {
-                            p0Started.countDown()
-                            releaseP0.await(10, TimeUnit.SECONDS)
-                        }
-                        "/s0-p1.png", "/s1.mp4" -> allPhase2Started.countDown()
-                    }
-                    allEvents.add("end:$path")
-                    return if (path.endsWith(".mp4")) {
-                        MockResponse().setResponseCode(200).setHeader("Content-Type", "video/mp4").setBody(Buffer().write(validMp4))
-                    } else {
-                        MockResponse().setResponseCode(200).setHeader("Content-Type", "image/png").setBody(Buffer().write(pngBytes))
-                    }
-                }
-            }
-
-            val imageLoaderB = ScreenImageLoader(
-                httpClient = OkHttpClient(),
-                allowInsecureLocalhost = true,
-                bitmapDecoder = { _, _, _ -> fakeBitmap },
-            )
-            val videoCacheB = ScreenVideoCache(
-                cacheDir = File(tempDir, "phase2_videos_b"),
-                httpClient = ScreenVideoCache.createVideoOkHttpClient(allowInsecureLocalhost = true),
-                allowInsecureLocalhost = true,
-            )
-
-            val allJob = launch(Dispatchers.Default) {
-                ScreenMediaPreloader.warmFlowAllMedia(
-                    flow = flow,
-                    imageLoader = imageLoaderB,
-                    videoCache = videoCacheB,
-                    reduceMotion = false,
-                    allowInsecureLocalhost = true,
-                    priority = ScreenVideoCache.Priority.HIGH,
-                )
-            }
-            assertTrue(p0Started.await(2, TimeUnit.SECONDS))
-            Thread.sleep(60)
-            synchronized(allEvents) {
-                assertFalse(allEvents.any { it == "start:/s0-p1.png" || it == "start:/s1.png" || it == "start:/s1.mp4" })
-            }
-
-            releaseP0.countDown()
-            assertTrue(allPhase2Started.await(2, TimeUnit.SECONDS))
-            withTimeoutOrNull(2_000L) { allJob.join() }
-            assertTrue(allJob.isCompleted)
-
-            synchronized(allEvents) {
-                assertTrue(allEvents.indexOf("end:/s0-p0.png") < allEvents.indexOf("start:/s0-p1.png"))
-                assertTrue(allEvents.indexOf("end:/s0-p0.png") < allEvents.indexOf("start:/s1.mp4"))
-            }
+            val paths = List(3) { server.takeRequest(2, TimeUnit.SECONDS)?.path }
+            assertEquals(setOf("/p0.png", "/p1.png", "/tail.mp4"), paths.toSet())
+            assertFalse(pending.isCompleted)
+            releasePages.countDown()
+            val tail = withTimeoutOrNull(2_000L) { pending.await() }
+            assertTrue(tail?.isActive == true)
+            assertNotNull(loader.cachedSync("$baseUrl/p0.png"))
+            assertNotNull(loader.cachedSync("$baseUrl/p1.png"))
+            assertEquals("/p2.png", server.takeRequest(2, TimeUnit.SECONDS)?.path)
+            releaseVideo.countDown()
+            assertNotNull(withTimeoutOrNull(2_000L) { tail!!.join() })
+            assertNotNull(cache.cachedFile("$baseUrl/tail.mp4"))
+            assertEquals(4, server.requestCount)
         } finally {
-            releaseFirstPaint.countDown()
-            releaseP0.countDown()
-            continuationScope.cancel()
+            releasePages.countDown()
+            releaseVideo.countDown()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `overlapping small and large loads decode different sizes from one GET`() = runBlocking {
+        val release = CountDownLatch(1)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                release.await(5, TimeUnit.SECONDS)
+                val png = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 13, 10, 26, 10, 0, 0, 0, 13)
+                return MockResponse().setHeader("Content-Type", "image/png").setBody(Buffer().write(png))
+            }
+        }
+        val loader = ScreenImageLoader(OkHttpClient(), allowInsecureLocalhost = true,
+            bitmapDecoder = { _, w, h -> Bitmap.createBitmap(w, h.takeIf { it > 0 } ?: w, Bitmap.Config.ARGB_8888) })
+        val url = "$baseUrl/size.png"
+        try {
+            val small = async(start = CoroutineStart.UNDISPATCHED) { loader.load(url, 128, 0) }
+            assertNotNull(server.takeRequest(2, TimeUnit.SECONDS))
+            val tall = async(start = CoroutineStart.UNDISPATCHED) { loader.load(url, 128, 1024) }
+            val large = async(start = CoroutineStart.UNDISPATCHED) { loader.load(url, 1024, 1024) }
+            release.countDown()
+            assertEquals(128, small.await()?.width)
+            assertEquals(1024, tall.await()?.height)
+            assertEquals(1024, large.await()?.width)
+            assertEquals(1, server.requestCount)
+        } finally {
+            release.countDown()
         }
     }
 
@@ -1557,7 +1473,7 @@ class AppActorUiMediaPreloadAndCacheTest {
     }
 
     @Test
-    fun `warmPriorityFlow leaves Phase 1 running past budgetMs and keeps Phase 2 gated until it finishes`() = runBlocking {
+    fun `warmPriorityFlow keeps downloads running past budgetMs`() = runBlocking {
         val pngBytes = byteArrayOf(
             0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
             0x00, 0x00, 0x00, 0x0D,
@@ -1652,26 +1568,18 @@ class AppActorUiMediaPreloadAndCacheTest {
 
             val continuationJob = withTimeoutOrNull(2_000L) { foreground.await() }
             assertNotNull("Expected warmPriorityFlow to return continuationJob on budget timeout", continuationJob)
-            assertTrue("Expected Phase 1 continuationJob to stay active after budgetMs", continuationJob!!.isActive)
-
-            Thread.sleep(60)
-            synchronized(events) {
-                assertFalse(
-                    "Phase 2 must wait until Phase 1 finishes even after budgetMs expires",
-                    events.any { it == "start:/s1.png" || it == "start:/v1.mp4" },
-                )
-            }
+            assertTrue("Expected continuationJob to stay active after budgetMs", continuationJob!!.isActive)
 
             releaseFirst.countDown()
             assertNotNull(withTimeoutOrNull(3_000L) { continuationJob.join() })
-            assertFalse("Phase 1 continuationJob must complete without cancellation", continuationJob.isCancelled)
+            assertFalse("continuationJob must complete without cancellation", continuationJob.isCancelled)
             assertEquals(1, firstRequests.get())
             assertNotNull(imageLoader.cachedSync("$baseUrl/first.png", 0, 0))
             assertNotNull(imageLoader.cachedSync("$baseUrl/s1.png", 0, 0))
             assertNotNull(videoCache.cachedFile("$baseUrl/v1.mp4"))
             synchronized(events) {
-                assertTrue(events.indexOf("end:/first.png") < events.indexOf("start:/s1.png"))
-                assertTrue(events.indexOf("end:/first.png") < events.indexOf("start:/v1.mp4"))
+                assertTrue(events.indexOf("start:/s1.png") in 0 until events.indexOf("end:/first.png"))
+                assertTrue(events.indexOf("start:/v1.mp4") in 0 until events.indexOf("end:/first.png"))
             }
         } finally {
             releaseFirst.countDown()
@@ -1680,7 +1588,7 @@ class AppActorUiMediaPreloadAndCacheTest {
     }
 
     @Test
-    fun `warmPriorityFlow awaits entrySecondaryImageUrls and completes them before starting trailingImageUrls`() = runBlocking {
+    fun `warmPriorityFlow awaits page two while released slots warm the tail`() = runBlocking {
         val pngBytes = byteArrayOf(
             0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
             0x00, 0x00, 0x00, 0x0D,
@@ -1772,13 +1680,6 @@ class AppActorUiMediaPreloadAndCacheTest {
             assertTrue(p1Started.await(2, TimeUnit.SECONDS))
             Thread.sleep(60)
             assertFalse("Expected warmPriorityFlow to await entrySecondaryImageUrls", foreground.isCompleted)
-            synchronized(events) {
-                assertFalse(
-                    "trailingImageUrls must not start before entrySecondaryImageUrls complete",
-                    events.any { it == "start:/s1.png" },
-                )
-            }
-
             releaseP1.countDown()
             val continuationJob = withTimeoutOrNull(2_000L) { foreground.await() }
             assertTrue("Expected p1.png to finish before warmPriorityFlow returned", p1Ended.get())
@@ -1787,7 +1688,6 @@ class AppActorUiMediaPreloadAndCacheTest {
             synchronized(events) {
                 assertTrue(events.indexOf("end:/p1.png") >= 0)
                 assertTrue(events.indexOf("start:/s1.png") >= 0)
-                assertTrue(events.indexOf("end:/p1.png") < events.indexOf("start:/s1.png"))
             }
         } finally {
             releaseP1.countDown()

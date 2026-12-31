@@ -38,6 +38,7 @@ import com.appactor.screens.ScreenTextDirection
 import com.appactor.screens.StoreWords
 import com.appactor.screens.currentValidManifest
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
@@ -143,6 +144,7 @@ public object AppActorUI {
 
     private val configVersionCounter = AtomicLong(0L)
     private val runtimeLock = Any()
+    @Volatile
     private var runtimeHolder: RuntimeHolder? = null
     private val resetRegistered = AtomicBoolean(false)
     private val preloadScheduler = ScreenPreloadScheduler()
@@ -379,6 +381,7 @@ public object AppActorUI {
         dismissOnPurchase: Boolean = true,
         onEvent: ((ScreenEvent) -> Unit)? = null,
     ): ScreenOperationResult<ScreenPresentationSession> {
+        val startedAt = System.nanoTime()
         ensureResetListenerRegistered()
         val resolvedContext = appContext
             ?: AppActorScreensSpi.applicationContext()
@@ -420,20 +423,10 @@ public object AppActorUI {
                 )
             }
 
-            val allowInsecure = configuration.allowInsecureLocalhost
-            val imageLoader = ScreenImageLoader.shared(resolvedContext, allowInsecure)
-            val videoCache = ScreenVideoCache.shared(resolvedContext, allowInsecure)
-            val reduceMotion = isReduceMotionEnabled(resolvedContext)
-            val warmupJob = preloadScheduler.scope.launch {
-                ScreenMediaPreloader.warmFlowAllMedia(
-                    flow = flow,
-                    imageLoader = imageLoader,
-                    videoCache = videoCache,
-                    reduceMotion = reduceMotion,
-                    allowInsecureLocalhost = allowInsecure,
-                    priority = ScreenVideoCache.Priority.HIGH,
-                )
-            }
+            if (!isCurrent(runtime, snapshot)) return staleOperation()
+            val warmupJob = warmForPresentation(
+                resolvedContext, flow, opToken, startedAt, timeoutMs,
+            )
 
             val manifestGeneration = prepared.pack.manifestGeneration
                 ?: runtime.coordinator.cachedManifestPlacementKeysAsync()?.first
@@ -465,6 +458,10 @@ public object AppActorUI {
                     created.seedResolvedPackages(null, cached)
                 }
             }
+            synchronized(runtimeLock) {
+                if (!isCurrent(runtime, snapshot)) return staleOperation()
+                ScreenPresentationSessionRegistry.put(session)
+            }
             preparedToRelease = null
             handedToSession = true
             preloadScheduler.finishHighPriorityOperation(
@@ -475,7 +472,6 @@ public object AppActorUI {
                 scheduleBackgroundWhenIdle = canResumeBackground,
                 backgroundTask = bgTask,
             )
-            ScreenPresentationSessionRegistry.put(session)
             return ScreenOperationResult.Success(session)
         } finally {
             if (!handedToSession) {
@@ -518,11 +514,12 @@ public object AppActorUI {
             is ScreenOperationResult.Success -> prepared.value
             is ScreenOperationResult.Failure -> return prepared
         }
-        if (!isActivityPresenterReady(activity)) {
-            session.cancelIfUnexposed()
-            return ScreenOperationResult.Failure(ScreenError.NoPresenter)
+        return synchronized(runtimeLock) {
+            if (session.isDismissed || ScreenPresentationSessionRegistry.get(session.presentationId) !== session) {
+                return staleOperation()
+            }
+            launchScreenActivity(activity, session)
         }
-        return launchScreenActivity(activity, session)
     }
 
     /**
@@ -631,6 +628,7 @@ public object AppActorUI {
         dismissOnPurchase: Boolean = false,
         onEvent: ((ScreenEvent) -> Unit)? = null,
     ): ScreenOperationResult<ScreenPluginPresentationHandle> {
+        val startedAt = System.nanoTime()
         ensureResetListenerRegistered()
         if (!isActivityPresenterReady(activity)) {
             return ScreenOperationResult.Failure(ScreenError.NoPresenter)
@@ -679,21 +677,10 @@ public object AppActorUI {
                 )
             }
 
-            val allowInsecure = configuration.allowInsecureLocalhost
-            val imageLoader = ScreenImageLoader.shared(context, allowInsecure)
-            val videoCache = ScreenVideoCache.shared(context, allowInsecure)
-            val reduceMotion = isReduceMotionEnabled(context)
-            val warmupJob = preloadScheduler.scope.launch {
-                ScreenMediaPreloader.warmFlowAllMedia(
-                    flow = flow,
-                    imageLoader = imageLoader,
-                    videoCache = videoCache,
-                    reduceMotion = reduceMotion,
-                    allowInsecureLocalhost = allowInsecure,
-                    priority = ScreenVideoCache.Priority.HIGH,
-                )
-            }
-            preloadScheduler.trackHighPriorityJob(opToken, warmupJob)
+            if (!isCurrent(runtime, snapshot)) return staleOperation()
+            warmForPresentation(
+                context, flow, opToken, startedAt, timeoutMs,
+            )
 
             val device = DeviceContextProvider.read(context)
             val userContext = buildUserConditionContext(
@@ -720,10 +707,13 @@ public object AppActorUI {
                     created.seedResolvedPackages(null, cached)
                 }
             }
-            handedToSession = true
-            ScreenPresentationSessionRegistry.put(session)
-
-            return launchScreenActivity(activity, session)
+            // Serialize registration and launch with the reset listener's runtime invalidation.
+            return synchronized(runtimeLock) {
+                if (!isCurrent(runtime, snapshot)) return staleOperation()
+                ScreenPresentationSessionRegistry.put(session)
+                handedToSession = true
+                launchScreenActivity(activity, session)
+            }
         } finally {
             if (!handedToSession) {
                 preloadScheduler.cancelHighPriorityOperation(opToken, scheduleBackgroundWhenIdle = false)
@@ -867,6 +857,31 @@ public object AppActorUI {
             return false
         }
         return true
+    }
+
+    private fun isCurrent(runtime: RuntimeHolder, snapshot: AppActorScreensRuntimeSnapshot): Boolean {
+        if (runtimeHolder !== runtime) return false
+        val current = AppActorScreensSpi.runtimeSnapshot() ?: return false
+        return current.sessionId == snapshot.sessionId && current.operationEpoch == snapshot.operationEpoch
+    }
+
+    private fun staleOperation() = ScreenOperationResult.Failure(ScreenError.Skipped("epoch_changed"))
+
+    private suspend fun warmForPresentation(
+        context: Context,
+        flow: ResolvedFlow,
+        token: ScreenPreloadScheduler.OperationToken,
+        startedAt: Long,
+        timeoutMs: Long?,
+    ): Job? {
+        val allowInsecure = configuration.allowInsecureLocalhost
+        val elapsed = (System.nanoTime() - startedAt).coerceAtLeast(0) / 1_000_000L
+        val budget = timeoutMs?.let { (it.coerceAtLeast(0L) - elapsed).coerceAtLeast(0L) }
+            ?: ScreenMediaPreloader.DEFAULT_WARMUP_BUDGET_MS
+        return ScreenMediaPreloader.warmPriorityFlow(
+            flow, ScreenImageLoader.shared(context, allowInsecure), ScreenVideoCache.shared(context, allowInsecure),
+            isReduceMotionEnabled(context), allowInsecure, budget, preloadScheduler.scope,
+        ) { job -> preloadScheduler.trackHighPriorityJob(token, job) }
     }
 
     private fun launchScreenActivity(

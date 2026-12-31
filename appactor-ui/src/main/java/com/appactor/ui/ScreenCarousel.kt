@@ -74,6 +74,12 @@ internal val LocalCarouselId = compositionLocalOf<String?> { null }
 
 private const val LOOP_VIRTUAL_PAGE_COUNT = 1_000_000
 
+internal fun initialCarouselPage(value: Double?, count: Int, loop: Boolean): Int {
+    if (count <= 0 || value == null || !value.isFinite()) return 0
+    val page = if (loop) value % count else value
+    return normalizeCarouselPage(page.toInt(), count, loop)
+}
+
 internal fun normalizeCarouselPage(
     page: Int,
     count: Int,
@@ -145,12 +151,8 @@ internal fun RenderCarousel(
 
     val pageCount = pages.size
     val fallbackInitial = remember(carouselKey, stateVar, pageCount, loop) {
-        if (stateVar != null) {
-            val raw = (context.stateStore.getVar(stateVar) as? Number)?.toDouble()
-            if (raw != null && raw.isFinite()) normalizeCarouselPage(raw.toInt(), pageCount, loop) else 0
-        } else {
-            0
-        }
+        val raw = stateVar?.let { context.stateStore.getVar(it) as? Number }
+        initialCarouselPage(raw?.toDouble(), pageCount, loop)
     }
     val initialPage = normalizeCarouselPage(
         session?.savedCarouselPage(carouselKey) ?: fallbackInitial,

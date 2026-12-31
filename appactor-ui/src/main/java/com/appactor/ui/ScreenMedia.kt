@@ -368,10 +368,8 @@ internal fun RenderVideo(
 ) {
     val props = node.properties
     val source = props["source"].jsonString()
-    val posterUrl = props["poster"].jsonString()
     val loop = props["loop"].jsonBool() != false
     val contentMode = props["fit"].jsonString() ?: props["contentMode"].jsonString() ?: "cover"
-    val contentScale = resolveContentScale(contentMode)
     val padding = SurfaceParser.padding(props["padding"]).toPaddingValues()
     val clipShape = props["clipShape"].jsonString()
     val radii = SurfaceParser.cornerRadii(props["cornerRadius"])
@@ -381,23 +379,16 @@ internal fun RenderVideo(
 
     val androidContext = LocalContext.current
     val appContext = androidContext.applicationContext
-    val density = LocalDensity.current
     val reduceMotion = rememberEffectiveReduceMotion(context.reduceMotionOverride)
     val allowInsecure = AppActorUI.allowInsecureLocalhost()
     val shouldPlayVideo = shouldCreateVideoPlayer(source, reduceMotion, allowInsecure)
-    val explicitW = props["width"].jsonDouble()?.toFloat()?.let { with(density) { it.dp.roundToPx() } } ?: 0
-    val explicitH = props["height"].jsonDouble()?.toFloat()?.let { with(density) { it.dp.roundToPx() } } ?: 0
-    var measuredSize by remember { mutableStateOf(IntSize.Zero) }
     var isInViewport by remember { mutableStateOf(false) }
-    val reqW = if (measuredSize.width > 0) measuredSize.width else explicitW
-    val reqH = if (measuredSize.height > 0) measuredSize.height else explicitH
 
     val containerModifier = extra
         .applyParentPlacement(node, context)
         .padding(padding)
         .applyNodeFrame(node, skipOffset = LocalSequenceFrameState.current.controlsTranslation(node))
         .then(if (shouldClip) Modifier.clip(shape) else Modifier)
-        .onSizeChanged { measuredSize = it }
         .onGloballyPositioned { coordinates ->
             if (!coordinates.isAttached) {
                 isInViewport = false
@@ -425,18 +416,6 @@ internal fun RenderVideo(
     Box(
         modifier = containerModifier.then(semanticsModifier),
     ) {
-        val posterBitmap = if (!posterUrl.isNullOrBlank()) {
-            rememberLoadedBitmap(
-                appContext = appContext,
-                url = posterUrl,
-                reqWidth = reqW,
-                reqHeight = reqH,
-                enabled = reqW > 0 || reqH > 0,
-            )
-        } else {
-            null
-        }
-
         val videoCache = remember(appContext, allowInsecure) {
             ScreenVideoCache.shared(appContext, allowInsecure)
         }
@@ -528,22 +507,9 @@ internal fun RenderVideo(
             }
         }
 
-        // Poster remains visible until the first real video frame renders, on errors, and under Reduce Motion.
+        // Keep the fallback background until the player supplies its first frame.
         if (!firstFrameRendered || hasError || !shouldPlayVideo) {
-            if (posterBitmap != null) {
-                Image(
-                    bitmap = posterBitmap.asImageBitmap(),
-                    contentDescription = null,
-                    contentScale = contentScale,
-                    modifier = Modifier.fillMaxSize(),
-                )
-            } else {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(fallbackBg),
-                )
-            }
+            Box(Modifier.fillMaxSize().background(fallbackBg))
         }
     }
 }

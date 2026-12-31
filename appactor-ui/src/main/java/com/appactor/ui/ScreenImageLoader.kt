@@ -18,7 +18,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
-import kotlinx.coroutines.withContext
 import okhttp3.Cache
 import okhttp3.Call
 import okhttp3.Callback
@@ -69,18 +68,20 @@ internal class ScreenImageLoader(
         val deferred: Deferred<Bitmap?>,
         var waiters: Int = 0,
     ) {
-        val effectiveW: Int get() = if (bucketW > 0) bucketW else DEFAULT_MAX_DIMENSION_PX
-        val effectiveH: Int get() = if (bucketH > 0) bucketH else DEFAULT_MAX_DIMENSION_PX
-
         fun covers(reqBucketW: Int, reqBucketH: Int): Boolean {
-            val reqEffW = if (reqBucketW > 0) reqBucketW else DEFAULT_MAX_DIMENSION_PX
-            val reqEffH = if (reqBucketH > 0) reqBucketH else DEFAULT_MAX_DIMENSION_PX
-            return effectiveW >= reqEffW && effectiveH >= reqEffH
+            if (bucketW == 0 && bucketH == 0) {
+                return maxOf(reqBucketW, reqBucketH) <= DEFAULT_MAX_DIMENSION_PX
+            }
+            // A single-axis decode cannot guarantee the resolution of the other axis.
+            if (reqBucketW == 0 && reqBucketH == 0) return false
+            return bucketW >= reqBucketW && bucketH >= reqBucketH
         }
     }
 
     private val inFlightLock = Any()
     private val inFlight = HashMap<String, InFlightEntry>()
+    // A decode may be size-specific. All overlapping decodes share one validated response.
+    private val downloads = HashMap<String, Deferred<ByteArray?>>()
 
     internal fun cachedSync(
         url: String,
@@ -151,13 +152,15 @@ internal class ScreenImageLoader(
                 reusable.waiters += 1
                 reusable
             } else {
+                val download = downloads.getOrPut(trimmed) { scope.async { fetchBytes(trimmed) } }
                 InFlightEntry(
                     key = cacheKey,
                     url = trimmed,
                     bucketW = bucketW,
                     bucketH = bucketH,
                     deferred = scope.async(ioDispatcher) {
-                        fetchAndDecode(trimmed, bucketW, bucketH)?.also { bmp ->
+                        val bytes = download.await() ?: return@async null
+                        runCatching { bitmapDecoder(bytes, bucketW, bucketH) }.getOrNull()?.also { bmp ->
                             memoryCache.put(cacheKey, bmp)
                             latestKeyByUrl[trimmed] = cacheKey
                         }
@@ -172,74 +175,54 @@ internal class ScreenImageLoader(
         return try {
             entry.deferred.await()
         } finally {
-            var toCancel: Deferred<Bitmap?>? = null
-            synchronized(inFlightLock) {
-                entry.waiters -= 1
-                if (entry.waiters <= 0) {
-                    if (inFlight[entry.key] === entry) {
-                        inFlight.remove(entry.key)
-                        if (!entry.deferred.isCompleted) {
-                            toCancel = entry.deferred
-                        }
-                    }
-                } else if (entry.deferred.isCompleted && inFlight[entry.key] === entry) {
+            var unusedDownload: Deferred<ByteArray?>? = null
+            val lastWaiter = synchronized(inFlightLock) {
+                entry.waiters--
+                if (entry.waiters == 0 && inFlight[entry.key] === entry) {
                     inFlight.remove(entry.key)
-                }
+                    if (inFlight.values.none { it.url == trimmed }) {
+                        unusedDownload = downloads.remove(trimmed)
+                    }
+                    true
+                } else false
             }
-            toCancel?.cancel()
+            if (lastWaiter) entry.deferred.cancel()
+            unusedDownload?.cancel()
         }
     }
 
-    private suspend fun fetchAndDecode(
-        url: String,
-        reqWidth: Int,
-        reqHeight: Int,
-    ): Bitmap? = withContext(ioDispatcher) {
-        try {
-            val request = Request.Builder().url(url).get().build()
-            val response = awaitResponse(httpClient.newCall(request)) ?: return@withContext null
-            response.use { resp ->
-                if (!resp.isSuccessful) return@withContext null
-                val contentType = resp.header("Content-Type")
-                if (isGifMimeType(contentType)) return@withContext null
-                if (!isSupportedImageMimeType(contentType)) return@withContext null
-
-                val body = resp.body ?: return@withContext null
-                val contentLength = body.contentLength()
-                if (contentLength > MAX_IMAGE_BYTES) return@withContext null
-
-                val bytes = readBoundedBytes(body.byteStream(), MAX_IMAGE_BYTES) ?: return@withContext null
-                if (isGifMagicBytes(bytes)) return@withContext null
-                if (!isSupportedStaticImageMagicBytes(bytes)) return@withContext null
-
-                runCatching { bitmapDecoder(bytes, reqWidth, reqHeight) }.getOrNull()
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: IOException) {
-            null
-        }
-    }
-
-    private suspend fun awaitResponse(call: Call): Response? =
+    private suspend fun fetchBytes(url: String): ByteArray? =
         suspendCancellableCoroutine { cont ->
+            val request = Request.Builder().url(url).get().build()
+            val call = httpClient.newCall(request)
+            // Retain cancellation through the body read, including stalled responses.
             cont.invokeOnCancellation { call.cancel() }
-            call.enqueue(
-                object : Callback {
-                    override fun onFailure(call: Call, e: IOException) {
-                        if (cont.isActive) cont.resume(null)
-                    }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    cont.resume(null)
+                }
 
-                    override fun onResponse(call: Call, response: Response) {
-                        if (cont.isActive) {
-                            cont.resume(response)
-                        } else {
-                            response.close()
-                        }
+                override fun onResponse(call: Call, response: Response) {
+                    val bytes = try {
+                        response.use { readImageBytes(it) }
+                    } catch (_: IOException) {
+                        null
                     }
-                },
-            )
+                    cont.resume(bytes)
+                }
+            })
         }
+
+    private fun readImageBytes(response: Response): ByteArray? {
+        if (!response.isSuccessful) return null
+        val type = response.header("Content-Type")
+        if (isGifMimeType(type) || !isSupportedImageMimeType(type)) return null
+        val body = response.body ?: return null
+        if (body.contentLength() > MAX_IMAGE_BYTES) return null
+        val bytes = readBoundedBytes(body.byteStream(), MAX_IMAGE_BYTES) ?: return null
+        if (isGifMagicBytes(bytes) || !isSupportedStaticImageMagicBytes(bytes)) return null
+        return bytes
+    }
 
     suspend fun prefetch(
         urls: List<String>,

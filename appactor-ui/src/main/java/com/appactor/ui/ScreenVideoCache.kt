@@ -520,7 +520,7 @@ internal class ScreenVideoCache(
 
     internal companion object {
         internal const val MAX_CACHE_BYTES: Long = 75L * 1024L * 1024L
-        internal const val MAX_CONCURRENT_DOWNLOADS: Int = 2
+        internal const val MAX_CONCURRENT_DOWNLOADS: Int = 3
         internal const val MAX_SINGLE_FILE_BYTES: Long = 15L * 1024L * 1024L
         internal const val CACHE_DIR_NAME: String = "appactor_ui_video_cache"
         private const val HTTP_OK = 200

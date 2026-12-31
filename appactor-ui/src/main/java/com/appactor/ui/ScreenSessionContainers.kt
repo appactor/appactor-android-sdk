@@ -137,8 +137,7 @@ private fun ScreenPresentationSession.findCarouselOnScreen(
 private fun ScreenPresentationSession.initialCarouselPageFromState(reg: CarouselRegistration): Int {
     val stateVar = reg.stateVar ?: return 0
     val raw = (stateStore.getVar(stateVar) as? Number)?.toDouble() ?: return 0
-    if (!raw.isFinite()) return 0
-    return normalizeCarouselPage(raw.toInt(), reg.pageCount, reg.loop)
+    return initialCarouselPage(raw, reg.pageCount, reg.loop)
 }
 
 /**

@@ -86,7 +86,9 @@ internal class ScreenCasStore(
         jsonSha256: String,
         jsonBytes: ByteArray,
         protectedHashes: Set<String> = emptySet(),
+        canCommit: () -> Boolean = { true },
     ): Boolean = lock.withLock {
+        if (!canCommit()) return false
         if (!ScreenCrypto.sha256HexRegex.matches(jsonSha256)) return false
         if (jsonBytes.size > ScreenPackValidator.MAX_JSON_BYTES || jsonBytes.size > maxBytes) return false
         if (ScreenCrypto.sha256Hex(jsonBytes) != jsonSha256) return false

@@ -198,7 +198,11 @@ internal class ScreenPreviewResolver(
         }
 
         withContext(Dispatchers.IO) {
-            previewCasStore.put(artifact.jsonSha256, downloaded)
+            // The cache lock can be held across a reset.
+            previewCasStore.put(artifact.jsonSha256, downloaded) { operationEpochProvider() == startEpoch }
+        }
+        if (operationEpochProvider() != startEpoch) {
+            return ScreenOperationResult.Failure(ScreenError.Skipped("epoch_changed"))
         }
 
         val direction = ScreenLocaleResolver.directionOf(preview.language) ?: ScreenTextDirection.LTR
