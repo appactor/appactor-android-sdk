@@ -348,6 +348,70 @@ class AppActorUiActionsAndCheckoutTest {
         assertEquals(listOf("s1", "s2"), session.navigationState.stack)
     }
 
+    private fun customActionForm() = ResolvedFlowDecoder.decode(
+        """
+        {
+          "type": "Flow", "schemaVersion": "1.0", "compilerDigest": "custom-gate", "minSdkVersion": "0.0.1",
+          "id": "form", "language": "en", "direction": "ltr", "entry": "s1",
+          "screens": [
+            { "type": "Screen", "id": "s1", "body": { "type": "ScreenBody",
+              "child": { "type": "Column", "children": [
+                { "type": "TextField", "name": "email", "required": true },
+                { "type": "Button", "waits": false, "accessibilityLabel": "Continue",
+                  "onTap": { "type": "customAction", "name": "save", "screen": "s2" } }
+              ] }
+            } },
+            { "type": "Screen", "id": "s2" }
+          ]
+        }
+        """.trimIndent(),
+    )
+
+    @Test
+    fun `customAction without a target runs with an empty required field`() = runTest {
+        val registry = ScreenActionRegistry()
+        registry.registerCustomAction("save") { ScreenCustomActionResult.Completed("saved") }
+        val session = ScreenPresentationSession.local(
+            flow = customActionForm(),
+            actionRegistry = registry,
+            mainDispatcher = StandardTestDispatcher(testScheduler),
+        )
+        val result = session.dispatchTapAction(
+            buildJsonObject {
+                put("type", "customAction")
+                put("name", "save")
+            },
+            sourceNodeId = "save",
+            waits = false,
+        )
+        assertEquals(ScreenActionDeliveryStatus.COMPLETED, result.status)
+        assertEquals("saved", result.value)
+        assertTrue(session.fieldErrors.isEmpty())
+    }
+
+    @Test
+    fun `customAction button with a screen exposes the required input gate even when waits is false`() {
+        val session = ScreenPresentationSession.local(flow = customActionForm())
+        session.setLifecycleState(visible = true, backgrounded = false, covered = false)
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        try {
+            controller.get().setContent { FlowView(session = session) }
+            fun gateDescription(): String? {
+                measureAndLayout(controller)
+                val root = findRootForTest(controller.get().window.decorView)!!
+                return collectSemanticsNodes(root.semanticsOwner.unmergedRootSemanticsNode)
+                    .single { it.config.getOrNull(SemanticsProperties.ContentDescription) == listOf("Continue") }
+                    .config.getOrNull(SemanticsProperties.StateDescription)
+            }
+            assertEquals("Complete required inputs to continue", gateDescription())
+            session.setFieldValue("email", "user@example.com")
+            assertNull(gateDescription())
+        } finally {
+            session.dismiss()
+            controller.pause().stop().destroy()
+        }
+    }
+
     @Test
     fun `legacy action aliases and fallback router cannot complete a custom action`() = runTest {
         val registry = ScreenActionRegistry()

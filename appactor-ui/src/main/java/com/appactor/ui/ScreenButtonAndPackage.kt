@@ -104,7 +104,7 @@ internal fun RenderButton(
     val onTap = props["onTap"].jsonObj()
     val tapType = onTap?.tapActionType()
     val customNavigation = tapType == "customAction" && onTap?.hasPostActionTarget() == true
-    val waits = props["waits"].jsonBool() ?: customNavigation
+    val waits = props["waits"].jsonBool() == true
     val sourceNodeId = props["id"].jsonString()?.takeIf { it.isNotBlank() } ?: nodeKey
     val a11yLabel = props["accessibilityLabel"].jsonString()?.takeIf { it.isNotBlank() }
     val pressScaleTarget = (props["pressScale"].jsonDouble()?.toFloat() ?: 1f).coerceIn(0.94f, 1f)
@@ -117,7 +117,7 @@ internal fun RenderButton(
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     var isInViewport by remember(nodeKey) { mutableStateOf(true) }
 
-    val isGatedNavigate = waits && (tapType == "navigate" || customNavigation)
+    val isGatedNavigate = (tapType == "navigate" && waits) || customNavigation
     // Observe reactive revisions so gates, store busy state, and selection stay live.
     session?.stateRevision
     val pendingGateIssues = if (isGatedNavigate && session != null) {
