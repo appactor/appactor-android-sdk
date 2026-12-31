@@ -62,7 +62,6 @@ internal class ScreenRepository(
         val snapshot: VerifiedManifestSnapshot,
         val fetchSeq: Long,
         val fromPending: Boolean,
-        val packsVerifiedForLocales: List<String>? = null,
     )
 
     internal val pkHash: String = ScreenCrypto.sha256Hex(apiKey)
@@ -318,8 +317,7 @@ internal class ScreenRepository(
         val epoch = operationEpochProvider()
         val inMemory = memoryManifest?.takeIf { memoryEpoch == epoch && isSnapshotValid(it, now) }
         if (inMemory != null) return inMemory
-        val persisted = manifestStore.loadForRevalidation()
-        return persisted?.takeIf { isSnapshotValid(it, now) }
+        return manifestStore.loadValid(now, allowedKeyIds = keyring.keys)
     }
 
     internal fun isSnapshotValid(snapshot: VerifiedManifestSnapshot, now: Double): Boolean {
