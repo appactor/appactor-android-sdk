@@ -37,6 +37,8 @@ internal enum class ScreenActionDeliveryStatus {
     PENDING,
     TIMED_OUT,
     CANCELLED,
+    DENIED,
+    RESTRICTED,
     FAILED,
     IGNORED,
     STALE_SUPPRESSED,

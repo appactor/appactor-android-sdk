@@ -227,6 +227,37 @@ class AppActorUIPluginTest {
     }
 
     @Test
+    fun `custom action bridge preserves non-completed replies`() = runBlocking {
+        val host = FakeHost()
+        val events = CopyOnWriteArrayList<Pair<String, JsonObject>>()
+        val listener = UiPluginEventListener { name, json -> events.add(name to parse(json)) }
+        val router = UiPluginRouter(activityProvider = { null }, listenerProvider = { listener }, host = host)
+        router.route("register_screen_action", """{"name":"save"}""")
+        val handler = host.actionHandlers.getValue("save")
+        val replies = mapOf(
+            "cancelled" to ScreenCustomActionResult.Cancelled,
+            "denied" to ScreenCustomActionResult.Denied,
+            "restricted" to ScreenCustomActionResult.Restricted,
+            "failed" to ScreenCustomActionResult.Failed(),
+            "unavailable" to ScreenCustomActionResult.Unavailable,
+            "ignored" to ScreenCustomActionResult.Ignored,
+        )
+        for ((status, expected) in replies) {
+            events.clear()
+            val result = async { handler.handle(com.appactor.ui.ScreenActionContext("save", "s1")) }
+            val request = awaitEvent(events, "screen_action_requested")
+            val callId = request.getValue("call_id").jsonPrimitive.content
+            val actionId = request.getValue("action_id").jsonPrimitive.content
+            val reply = router.route(
+                "complete_screen_action",
+                """{"call_id":"$callId","action_id":"$actionId","status":"$status"}""",
+            )
+            assertTrue(status, parse(reply).getValue("success").jsonObject.getValue("accepted").jsonPrimitive.boolean)
+            assertEquals(status, expected, result.await())
+        }
+    }
+
+    @Test
     fun `custom action single completion rejects duplicates mismatches and late replies`() = runBlocking {
         val host = FakeHost()
         val events = CopyOnWriteArrayList<Pair<String, JsonObject>>()
