@@ -8,6 +8,7 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
+import com.appactor.android.models.AppActorAttributeValue
 import com.appactor.screens.ConditionContext
 import com.appactor.screens.FlowStateStore
 import com.appactor.screens.NavigationAction
@@ -115,6 +116,8 @@ class AppActorUiInputsAndControlsTest {
         // Multi select enforces maxSelected = 2 and still rejects gate with 1 selection.
         val m1 = ScreenInputMath.choiceAnswerAfterTap("many", emptyList(), "mon", maxSelected = 2)
         session.setChoiceSelection("days", m1)
+        assertEquals(AppActorAttributeValue.string("weight"), session.collectedAnswers()["goal"])
+        assertEquals(AppActorAttributeValue.stringArray(listOf("mon")), session.collectedAnswers()["days"])
         assertEquals(listOf("days"), session.validateCurrentScreenGates().map { it.name })
 
         val m2 = ScreenInputMath.choiceAnswerAfterTap("many", m1, "wed", maxSelected = 2)
@@ -601,6 +604,12 @@ class AppActorUiInputsAndControlsTest {
                         },
                         {
                           "type": "Button",
+                          "testTag": "continue_btn",
+                          "onTap": { "type": "navigate", "screen": "next" },
+                          "child": { "type": "Text", "text": [{ "type": "literal", "value": "Continue" }] }
+                        },
+                        {
+                          "type": "Button",
                           "testTag": "skip_btn",
                           "waits": false,
                           "onTap": { "type": "navigate", "screen": "next", "stack": "push" },
@@ -643,6 +652,11 @@ class AppActorUiInputsAndControlsTest {
         val skipNode = nodes.first { it.config.getOrNull(SemanticsProperties.TestTag) == "skip_btn" }
         assertNull(helpNode.config.getOrNull(SemanticsProperties.StateDescription))
         assertNull(skipNode.config.getOrNull(SemanticsProperties.StateDescription))
+
+        val continueNode = nodes.first { it.config.getOrNull(SemanticsProperties.TestTag) == "continue_btn" }
+        assertNotNull(continueNode.config.getOrNull(SemanticsProperties.StateDescription))
+        continueNode.config[SemanticsActions.OnClick].action!!.invoke()
+        assertEquals(listOf("form"), session.navigationState.stack)
 
         skipNode.config[SemanticsActions.OnClick].action?.invoke()
         Shadows.shadowOf(Looper.getMainLooper()).idle()

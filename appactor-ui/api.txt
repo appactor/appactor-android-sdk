@@ -37,10 +37,15 @@ package com.appactor.ui {
 
   public final class ScreenActionContext {
     ctor public ScreenActionContext(String name, optional String? screenId, optional String? payload);
+    ctor public ScreenActionContext(String name, optional String? screenId, optional String? payload, optional java.util.Map<java.lang.String,? extends com.appactor.android.models.AppActorAttributeValue> params, optional java.util.Map<java.lang.String,? extends com.appactor.android.models.AppActorAttributeValue> answers);
+    method public java.util.Map<java.lang.String,com.appactor.android.models.AppActorAttributeValue> getAnswers();
     method public String getName();
+    method public java.util.Map<java.lang.String,com.appactor.android.models.AppActorAttributeValue> getParams();
     method public String? getPayload();
     method public String? getScreenId();
+    property public final java.util.Map<java.lang.String,com.appactor.android.models.AppActorAttributeValue> answers;
     property public final String name;
+    property public final java.util.Map<java.lang.String,com.appactor.android.models.AppActorAttributeValue> params;
     property public final String? payload;
     property public final String? screenId;
   }
@@ -121,6 +126,14 @@ package com.appactor.ui {
   }
 
   public sealed interface ScreenEvent {
+  }
+
+  public static final class ScreenEvent.AnswersCollected implements com.appactor.ui.ScreenEvent {
+    ctor public ScreenEvent.AnswersCollected(java.util.Map<java.lang.String,? extends com.appactor.android.models.AppActorAttributeValue> answers);
+    method public java.util.Map<java.lang.String,com.appactor.android.models.AppActorAttributeValue> component1();
+    method public com.appactor.ui.ScreenEvent.AnswersCollected copy(java.util.Map<java.lang.String,? extends com.appactor.android.models.AppActorAttributeValue> answers);
+    method public java.util.Map<java.lang.String,com.appactor.android.models.AppActorAttributeValue> getAnswers();
+    property public final java.util.Map<java.lang.String,com.appactor.android.models.AppActorAttributeValue> answers;
   }
 
   public static final class ScreenEvent.CustomAction implements com.appactor.ui.ScreenEvent {

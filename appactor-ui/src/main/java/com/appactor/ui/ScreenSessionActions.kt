@@ -3,6 +3,7 @@ package com.appactor.ui
 import android.app.Activity
 import android.content.Context
 import androidx.compose.ui.hapticfeedback.HapticFeedback
+import com.appactor.android.models.AppActorAttributeValue
 import com.appactor.screens.ActionResultNormalizer
 import com.appactor.screens.NavigationAction
 import com.appactor.screens.NavigationStateMachine
@@ -16,6 +17,8 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -463,6 +466,22 @@ private fun buildPostActionNavigate(action: JsonObject): JsonObject {
     }
 }
 
+private fun JsonElement.actionParameter(): AppActorAttributeValue? {
+    if (this is JsonPrimitive) {
+        if (isString) return AppActorAttributeValue.string(content)
+        booleanOrNull?.let { return AppActorAttributeValue.bool(it) }
+        return doubleOrNull?.takeIf { it.isFinite() }?.let { AppActorAttributeValue.number(it) }
+    }
+    if (this !is JsonArray) return null
+    val items = map { it as? JsonPrimitive ?: return null }
+    return when {
+        items.all { it.isString } -> AppActorAttributeValue.stringArray(items.map { it.content })
+        items.any { it.isString } -> null
+        items.all { it.booleanOrNull != null } -> AppActorAttributeValue.boolArray(items.map { it.booleanOrNull!! })
+        else -> AppActorAttributeValue.numberArray(items.map { it.doubleOrNull?.takeIf(Double::isFinite) ?: return null })
+    }
+}
+
 private suspend fun ScreenPresentationSession.handleCustomActionTap(
     callId: String,
     buttonKey: String?,
@@ -494,6 +513,14 @@ private suspend fun ScreenPresentationSession.handleCustomActionTap(
         lastActionMessage = "No handler registered for '$name'."
         return ScreenActionDeliveryResult(callId, ScreenActionDeliveryStatus.UNAVAILABLE)
     }
+    val context = actionCtx.toPublic(
+        params = buildMap {
+            (action["params"] as? JsonObject)?.forEach { (key, value) ->
+                value.actionParameter()?.let { put(key, it) }
+            }
+        },
+        answers = collectedAnswers(),
+    )
     val prevBusy = busyActionKey
     val actionBusy = buttonKey?.let { "action:$it" }
     if (actionBusy != null && prevBusy == null) {
@@ -505,7 +532,7 @@ private suspend fun ScreenPresentationSession.handleCustomActionTap(
             actionCtx = actionCtx,
             timeoutMs = ScreenActionRegistry.CUSTOM_ACTION_TIMEOUT_MS,
         ) {
-            handler.handle(actionCtx.toPublic())
+            handler.handle(context)
         }
     } finally {
         if (actionBusy != null && busyActionKey == actionBusy) {

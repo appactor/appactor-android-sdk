@@ -306,6 +306,72 @@ class AppActorUiPublicSurfaceTest {
     }
 
     @Test
+    fun `custom actions snapshot typed params and named answers before dismissal`() = runTest {
+        val events = mutableListOf<ScreenEvent>()
+        val registry = ScreenActionRegistry()
+        lateinit var captured: ScreenActionContext
+        registry.registerCustomAction("save") {
+            captured = it
+            ScreenCustomActionResult.Completed()
+        }
+        val session = ScreenPresentationSession.local(
+            flow = simpleSingleScreenFlow("answers"),
+            actionRegistry = registry,
+            mainDispatcher = StandardTestDispatcher(testScheduler),
+            onEvent = { events.add(it) },
+        )
+        session.setFieldValue("email", "private@example.test")
+        session.setChoiceSelection("goals", listOf("read", "write"))
+        session.setBooleanInput("news", null, false)
+        session.setNumberInput("amount", null, 0.0)
+        session.setPickerInput("level", null, "basic", setOf("basic"))
+        session.setBooleanInput(null, null, "local", true)
+        session.dispatchTapAction(buildJsonObject {
+            put("type", "customAction")
+            put("name", "save")
+            put("params", buildJsonObject {
+                put("id", "007")
+                put("trial", true)
+                put("scores", buildJsonArray { add(kotlinx.serialization.json.JsonPrimitive(2)) })
+            })
+        }, "save")
+        assertEquals(mapOf(
+            "id" to AppActorAttributeValue.string("007"),
+            "trial" to AppActorAttributeValue.bool(true),
+            "scores" to AppActorAttributeValue.numberArray(listOf(2.0)),
+        ), captured.params)
+        val answers = mapOf(
+            "email" to AppActorAttributeValue.string("private@example.test"),
+            "goals" to AppActorAttributeValue.stringArray(listOf("read", "write")),
+            "news" to AppActorAttributeValue.bool(false),
+            "amount" to AppActorAttributeValue.number(0),
+            "level" to AppActorAttributeValue.string("basic"),
+        )
+        session.setFieldValue("email", " ")
+        session.dismiss()
+        session.dismiss()
+        assertEquals(answers, captured.answers)
+        assertEquals(listOf(
+            ScreenEvent.CustomActionCompleted("save"),
+            ScreenEvent.AnswersCollected(answers - "email"),
+            ScreenEvent.Dismissed,
+        ), events)
+        assertNull(session.stateStore.getFieldAnswer("email"))
+    }
+
+    @Test
+    fun `blank or cleared answers do not emit an answers event`() {
+        val events = mutableListOf<ScreenEvent>()
+        val session = ScreenPresentationSession.local(simpleSingleScreenFlow("empty"), onEvent = { events.add(it) })
+        session.setFieldValue("name", "  ")
+        session.setChoiceSelection("goal", emptyList())
+        session.dismiss()
+        assertEquals(listOf(ScreenEvent.Dismissed), events)
+        assertTrue(ScreenActionContext("save").params.isEmpty())
+        assertTrue(ScreenActionContext("save").answers.isEmpty())
+    }
+
+    @Test
     fun `unregistered customAction emits ScreenEvent CustomAction while registered handler takes precedence`() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val events = mutableListOf<ScreenEvent>()
@@ -842,6 +908,31 @@ class AppActorUiPublicSurfaceTest {
             assertEquals(false, inFlightDuringEvent)
             assertTrue(session.isDismissed)
             assertEquals(listOf(ScreenEvent.Restore(outcome), ScreenEvent.Dismissed), events)
+        }
+
+        // A throwing host cannot replace a successful store result or block global delivery.
+        for (type in listOf("purchase", "restore")) {
+            val purchase = ScreenPurchaseOutcome.Success("annual", "pro_annual")
+            val restore = ScreenRestoreOutcome.Success(setOf("pro"))
+            val local = mutableListOf<ScreenEvent>()
+            val global = mutableListOf<ScreenEvent>()
+            AppActorUI.onEvent = { _, event -> global.add(event); error("global callback") }
+            val session = createSession(true, purchase, restore) { event ->
+                local.add(event)
+                error("host callback")
+            }
+            val result = session.dispatchTapAction(buildJsonObject {
+                put("type", type)
+                put("package", "annual")
+            }, type)
+            AppActorUI.onEvent = null
+            assertEquals(ScreenActionDeliveryStatus.COMPLETED, result.status)
+            val expected = if (type == "purchase") ScreenEvent.Purchase(purchase) else ScreenEvent.Restore(restore)
+            assertEquals(listOf(expected, ScreenEvent.Dismissed), local)
+            assertEquals(local, global)
+            assertTrue(session.isDismissed)
+            if (type == "purchase") assertEquals(purchase, session.lastPurchaseOutcome)
+            else assertEquals(restore, session.lastRestoreOutcome)
         }
 
         // Non-dismissing outcomes keep session open.

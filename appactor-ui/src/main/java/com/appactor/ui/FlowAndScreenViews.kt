@@ -28,6 +28,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -141,7 +142,10 @@ internal fun FlowView(
             }
 
             if (sheetScreen != null) {
-                val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+                val sheetState = rememberModalBottomSheetState(
+                    skipPartiallyExpanded = true,
+                    confirmValueChange = { it != SheetValue.Hidden || !session.isStoreBusy },
+                )
                 val sheetBg = sheetScreen.body?.properties?.get("background")
                 val (bgColor, _) = SurfaceParser.resolveBackgroundBrush(sheetBg, isDark)
                 val containerColor = bgColor ?: if (isDark) Color(0xFF1C1C1E) else Color.White
@@ -150,7 +154,7 @@ internal fun FlowView(
                 // and NavigationStateMachine rejects any second openSheet while sheet != null.
                 ModalBottomSheet(
                     onDismissRequest = {
-                        if (session.navigationState.sheet != null) {
+                        if (!session.isStoreBusy && session.navigationState.sheet != null) {
                             session.dismissSheet()
                         }
                     },
@@ -520,6 +524,7 @@ private fun ScreenHeaderView(
                             )
                             val glyph = headerNavGlyph(isSheet = isSheet, isRtl = isRtl)
                             IconButton(
+                                enabled = !session.isStoreBusy,
                                 onClick = {
                                     val type = if (isSheet) "dismissSheet" else "back"
                                     session.applyNavigationAction(NavigationAction(type = type))

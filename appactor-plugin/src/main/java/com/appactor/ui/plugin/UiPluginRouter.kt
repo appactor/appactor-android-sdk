@@ -413,6 +413,8 @@ internal class UiPluginRouter(
                 name = context.name,
                 screenId = context.screenId,
                 payload = context.payload,
+                params = context.params,
+                answers = context.answers,
             )
             try {
                 listener.onEvent(UiPluginModels.EVENT_SCREEN_ACTION_REQUESTED, eventJson)

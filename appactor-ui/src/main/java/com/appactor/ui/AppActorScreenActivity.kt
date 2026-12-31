@@ -35,6 +35,7 @@ public class AppActorScreenActivity : ComponentActivity() {
             object : OnBackPressedCallback(true) {
                 override fun handleOnBackPressed() {
                     val active = session ?: return finish()
+                    if (active.isStoreBusy) return
                     active.applyNavigationAction(NavigationAction(type = "back"))
                 }
             },

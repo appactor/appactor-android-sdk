@@ -1,5 +1,6 @@
 package com.appactor.ui
 
+import com.appactor.android.models.AppActorAttributeValue
 import java.util.Objects
 
 /**
@@ -68,6 +69,11 @@ public sealed interface ScreenOperationResult<out T> {
 public sealed interface ScreenEvent {
     /** Emitted when the screen becomes visible for the first time. */
     public data object Presented : ScreenEvent
+
+    /** Non-empty form answers delivered only to the host immediately before [Dismissed]. */
+    public data class AnswersCollected(public val answers: Map<String, AppActorAttributeValue>) : ScreenEvent {
+        override fun toString(): String = "AnswersCollected(redacted)"
+    }
 
     /** Emitted when the screen session closes. */
     public data object Dismissed : ScreenEvent
@@ -262,18 +268,27 @@ public class ScreenActionContext(
     public val name: String,
     public val screenId: String? = null,
     public val payload: String? = null,
+    public val params: Map<String, AppActorAttributeValue> = emptyMap(),
+    public val answers: Map<String, AppActorAttributeValue> = emptyMap(),
 ) {
+    // Retain the original JVM constructor and Kotlin default-argument entry point.
+    public constructor(name: String, screenId: String? = null, payload: String? = null) :
+        this(name, screenId, payload, emptyMap(), emptyMap())
+
     override fun equals(other: Any?): Boolean =
         other is ScreenActionContext &&
             name == other.name &&
             screenId == other.screenId &&
-            payload == other.payload
+            payload == other.payload &&
+            params == other.params &&
+            answers == other.answers
 
     override fun hashCode(): Int {
         var result = name.hashCode()
         result = 31 * result + (screenId?.hashCode() ?: 0)
         result = 31 * result + (payload?.hashCode() ?: 0)
-        return result
+        result = 31 * result + params.hashCode()
+        return 31 * result + answers.hashCode()
     }
 
     override fun toString(): String =

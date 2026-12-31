@@ -375,11 +375,28 @@ internal object UiPluginModels {
     private fun entitlementKeys(keys: Set<String>?): JsonElement =
         keys?.let { JsonArray(it.sorted().map(::JsonPrimitive)) } ?: JsonNull
 
+    private fun encodeAttributes(attributes: Map<String, AppActorAttributeValue>): JsonObject =
+        JsonObject(attributes.mapValues { (_, value) ->
+            when (value) {
+                is AppActorAttributeValue.StringValue -> JsonPrimitive(value.value)
+                is AppActorAttributeValue.BooleanValue -> JsonPrimitive(value.value)
+                is AppActorAttributeValue.NumberValue -> JsonPrimitive(value.value)
+                is AppActorAttributeValue.StringArrayValue -> JsonArray(value.value.map(::JsonPrimitive))
+                is AppActorAttributeValue.BooleanArrayValue -> JsonArray(value.value.map(::JsonPrimitive))
+                is AppActorAttributeValue.NumberArrayValue -> JsonArray(value.value.map(::JsonPrimitive))
+                is AppActorAttributeValue.DateValue -> JsonPrimitive(Instant.ofEpochMilli(value.value.time).toString())
+            }
+        })
+
     fun encodeScreenEvent(presentationId: String, event: ScreenEvent): String {
         val payload = buildJsonObject {
             put("presentation_id", presentationId)
             when (event) {
                 ScreenEvent.Presented -> put("type", "presented")
+                is ScreenEvent.AnswersCollected -> {
+                    put("type", "answers_collected")
+                    put("answers", encodeAttributes(event.answers))
+                }
                 ScreenEvent.Dismissed -> put("type", "dismissed")
                 is ScreenEvent.Purchase -> {
                     put("type", "purchase")
@@ -452,8 +469,10 @@ internal object UiPluginModels {
         name: String,
         screenId: String?,
         payload: String?,
+        params: Map<String, AppActorAttributeValue>,
+        answers: Map<String, AppActorAttributeValue>,
     ): String {
-        val params = payload?.trim()
+        val encodedParams = if (params.isNotEmpty()) encodeAttributes(params) else payload?.trim()
             ?.takeIf { it.startsWith("{") }
             ?.let { raw -> runCatching { json.parseToJsonElement(raw) as? JsonObject }.getOrNull() }
             ?: JsonObject(emptyMap())
@@ -462,8 +481,9 @@ internal object UiPluginModels {
             put("action_id", actionId)
             put("name", name)
             put("screen_id", screenId?.let(::JsonPrimitive) ?: JsonNull)
-            put("params", params)
-            put("payload", payload?.let(::JsonPrimitive) ?: JsonNull)
+            put("params", encodedParams)
+            put("answers", encodeAttributes(answers))
+            put("payload", payload ?: encodedParams.takeIf { it.isNotEmpty() }?.toString())
         }
         return json.encodeToString(JsonObject.serializer(), body)
     }
