@@ -126,7 +126,7 @@ class AppActorUiActionsAndCheckoutTest {
     }
 
     @Test
-    fun `custom action enforces 15s timeout suppresses late results and excludes oauth while requestPermission is no-op`() = runTest {
+    fun `custom action enforces 15s timeout suppresses late results and excludes oauth`() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val registry = ScreenActionRegistry()
         val seenContexts = mutableListOf<ScreenActionContext>()
@@ -220,17 +220,7 @@ class AppActorUiActionsAndCheckoutTest {
         runCurrent()
         assertEquals(listOf("s1", "s2"), session.navigationState.stack)
 
-        // 4. Legacy requestPermission is a forward-compatible COMPLETED no-op.
-        val permResult = session.dispatchTapAction(
-            buildJsonObject {
-                put("type", "requestPermission")
-                put("permission", "notifications")
-            },
-            sourceNodeId = "btn_perm",
-        )
-        assertEquals(ScreenActionDeliveryStatus.COMPLETED, permResult.status)
-
-        // 5. External HTTPS / OAuth return (>15s) is excluded from timeout; non-HTTPS rejected immediately.
+        // 4. External HTTPS / OAuth return (>15s) is excluded from timeout; non-HTTPS rejected immediately.
         val badUrlResult = session.dispatchTapAction(
             buildJsonObject {
                 put("type", "openUrl")
@@ -252,7 +242,71 @@ class AppActorUiActionsAndCheckoutTest {
         advanceTimeBy(25_000L)
         runCurrent()
         assertEquals(ScreenActionDeliveryStatus.COMPLETED, oauthDeferred.await().status)
+    }
 
+    @Test
+    fun `action alias navigates after completion and dismissal suppresses customAction navigation`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val registry = ScreenActionRegistry()
+        val customGate = CompletableDeferred<Unit>()
+        val dismissGate = CompletableDeferred<Unit>()
+
+        registry.registerCustomAction("save") {
+            customGate.await()
+            ScreenCustomActionResult.Completed("ok")
+        }
+        registry.registerCustomAction("slow_dismiss") {
+            dismissGate.await()
+            ScreenCustomActionResult.Completed("ok")
+        }
+
+        val aliasSession = ScreenPresentationSession.local(
+            flow = twoScreenFlow(),
+            actionRegistry = registry,
+            mainDispatcher = dispatcher,
+            actionDispatcher = dispatcher,
+        )
+        val aliasDeferred = async {
+            aliasSession.dispatchTapAction(
+                buildJsonObject {
+                    put("type", "action")
+                    put("action", "save")
+                    put("screen", "s2")
+                    put("stack", "replace")
+                },
+                sourceNodeId = "btn_save",
+            )
+        }
+        runCurrent()
+        assertEquals(listOf("s1"), aliasSession.navigationState.stack)
+        customGate.complete(Unit)
+        runCurrent()
+        assertEquals(ScreenActionDeliveryStatus.COMPLETED, aliasDeferred.await().status)
+        assertEquals(listOf("s2"), aliasSession.navigationState.stack)
+
+        val dismissSession = ScreenPresentationSession.local(
+            flow = twoScreenFlow(),
+            actionRegistry = registry,
+            mainDispatcher = dispatcher,
+            actionDispatcher = dispatcher,
+        )
+        val dismissDeferred = async {
+            dismissSession.dispatchTapAction(
+                buildJsonObject {
+                    put("type", "customAction")
+                    put("name", "slow_dismiss")
+                    put("screen", "s2")
+                },
+                sourceNodeId = "btn_dismiss_stale",
+            )
+        }
+        runCurrent()
+        dismissSession.dismiss()
+        dismissGate.complete(Unit)
+        runCurrent()
+        assertEquals(ScreenActionDeliveryStatus.STALE_SUPPRESSED, dismissDeferred.await().status)
+        assertTrue(dismissSession.isDismissed)
+        assertEquals(listOf("s1"), dismissSession.navigationState.stack)
     }
 
     @Test
@@ -1357,27 +1411,8 @@ class AppActorUiActionsAndCheckoutTest {
     }
 
     @Test
-    fun `legacy requestPermission is a no-op without calling router and haptic button fires strictly once`() = runTest {
+    fun `haptic button fires strictly once`() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
-        val routerCalled = AtomicInteger(0)
-        val router = ScreenActionRouter { _, _ -> routerCalled.incrementAndGet() }
-        val session = ScreenPresentationSession.local(
-            flow = twoScreenFlow(),
-            actionRouter = router,
-            mainDispatcher = dispatcher,
-            actionDispatcher = dispatcher,
-        )
-        val permResult = session.dispatchTapAction(
-            buildJsonObject {
-                put("type", "requestPermission")
-                put("permission", "notifications")
-            },
-            sourceNodeId = "btn_perm",
-        )
-        assertEquals(0, routerCalled.get())
-        assertEquals(ScreenActionDeliveryStatus.COMPLETED, permResult.status)
-
-        // Single haptic emission on type: "haptic" buttons.
         val hapticFlow = ResolvedFlowDecoder.decode(
             """
             {

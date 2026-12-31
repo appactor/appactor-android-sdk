@@ -478,7 +478,7 @@ class RuntimeParityTest {
     }
 
     @Test
-    fun actionResultNormalizerEnforcesUrlsAndPreservesDeniedVsCancelled() {
+    fun actionResultNormalizerEnforcesUrls() {
         assertTrue(ActionResultNormalizer.isHttpsUrl("https://appactor.com/terms?x=1#top"))
         assertFalse(ActionResultNormalizer.isHttpsUrl("http://appactor.com/terms"))
         assertFalse(ActionResultNormalizer.isHttpsUrl("javascript:alert(1)"))
@@ -523,26 +523,27 @@ class RuntimeParityTest {
         )
         assertTrue(allowedDeepLink.handled)
         assertEquals(ActionResultStatus.COMPLETED, allowedDeepLink.status)
+    }
 
-        val denied = ActionResultNormalizer.dispatchAction(
-            buildJsonObject {
-                put("type", "requestPermission")
-                put("permission", "notifications")
-            },
-            mapOf("onRequestPermission" to { "denied" }),
+    @Test
+    fun customActionPreservesAllSevenStatuses() {
+        val action = buildJsonObject { put("type", "customAction") }
+        val statuses = mapOf(
+            "completed" to ActionResultStatus.COMPLETED,
+            "denied" to ActionResultStatus.DENIED,
+            "cancelled" to ActionResultStatus.CANCELLED,
+            "failed" to ActionResultStatus.FAILED,
+            "ignored" to ActionResultStatus.IGNORED,
+            "restricted" to ActionResultStatus.RESTRICTED,
+            "unavailable" to ActionResultStatus.UNAVAILABLE,
         )
-        assertEquals(ActionResultStatus.DENIED, denied.status)
-        assertEquals(false, denied.ok)
-
-        val cancelled = ActionResultNormalizer.dispatchAction(
-            buildJsonObject {
-                put("type", "requestPermission")
-                put("permission", "notifications")
-            },
-            mapOf("onRequestPermission" to { "cancelled" }),
-        )
-        assertEquals(ActionResultStatus.CANCELLED, cancelled.status)
-        assertEquals(false, cancelled.ok)
+        for ((wire, expected) in statuses) {
+            for (outcome in listOf(wire, JsonPrimitive(wire), expected, buildJsonObject { put("status", wire) })) {
+                val result = ActionResultNormalizer.dispatchAction(action, mapOf("onCustomAction" to { outcome }))
+                assertTrue(result.handled)
+                assertEquals(wire, expected, result.status)
+            }
+        }
     }
 
     @Test
@@ -606,30 +607,12 @@ class RuntimeParityTest {
         assertEquals("two", TextTemplateResolver.pluralCategory("hebrew", 2))
         assertEquals("other", TextTemplateResolver.pluralCategory("other", 1))
 
-        // 3. ActionResultNormalizer unwraps JsonPrimitive and preserves explicit JsonNull permission.
+        // 3. ActionResultNormalizer unwraps a JsonPrimitive status.
         val failedFromJson = ActionResultNormalizer.dispatchAction(
             buildJsonObject { put("type", "purchase") },
             mapOf("onPurchase" to { JsonObject(mapOf("status" to JsonPrimitive("failed"))) }),
         )
         assertEquals(ActionResultStatus.FAILED, failedFromJson.status)
-
-        val deniedPrim = ActionResultNormalizer.normalizePermissionResult(JsonPrimitive("denied"))
-        assertEquals(PermissionResultStatus.DENIED, deniedPrim.status)
-        assertFalse(deniedPrim.ok)
-
-        val explicitNullPerm = ActionResultNormalizer.dispatchAction(
-            buildJsonObject {
-                put("type", "requestPermission")
-                put("permission", "notifications")
-            },
-            mapOf(
-                "onRequestPermission" to {
-                    JsonObject(mapOf("status" to JsonPrimitive("denied"), "permission" to JsonNull))
-                },
-            ),
-        )
-        assertEquals(ActionResultStatus.DENIED, explicitNullPerm.status)
-        assertNull((explicitNullPerm.result as NormalizedPermissionResult).permission)
 
         // 4. URL validator port range, backslash, \uFEFF / Unicode whitespace, and IDN host.
         assertFalse(ActionResultNormalizer.isHttpsUrl("https://example.com:65536/"))

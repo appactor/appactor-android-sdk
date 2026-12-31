@@ -11,14 +11,11 @@ import com.appactor.screens.RouteEvaluator
 import com.appactor.screens.RouteTarget
 import com.appactor.screens.jsonString
 import com.appactor.ui.ScreenPresentationSession.ActiveCallToken
-import com.google.android.gms.tasks.Task
-import com.google.android.play.core.review.ReviewManagerFactory
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -27,7 +24,6 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.put
 import java.util.UUID
-import kotlin.coroutines.resume
 
 /**
  * Executes purely synchronous built-in actions immediately on the main thread so navigation,
@@ -198,8 +194,6 @@ internal suspend fun ScreenPresentationSession.dispatchTapAction(
     val guardButton = buttonKey != null && tapType in setOf(
         "customAction",
         "action",
-        "requestPermission",
-        "requestReview",
         "openUrl",
         "deepLink",
         "purchase",
@@ -241,13 +235,9 @@ internal suspend fun ScreenPresentationSession.dispatchTapAction(
             }
             "openUrl" -> handleExternalUrlTap(callId, action, sourceNodeId, context, isDeepLink = false)
             "deepLink" -> handleExternalUrlTap(callId, action, sourceNodeId, context, isDeepLink = true)
-            "requestReview", "requestPermission", "customAction", "action" -> {
+            "customAction", "action" -> {
                 val originatingGeneration = screenGeneration.get()
-                val result = when (tapType) {
-                    "requestReview" -> handleRequestReviewTap(callId, activity)
-                    "requestPermission" -> ScreenActionDeliveryResult(callId, ScreenActionDeliveryStatus.COMPLETED)
-                    else -> handleCustomActionTap(callId, buttonKey, action, sourceNodeId)
-                }
+                val result = handleCustomActionTap(callId, buttonKey, action, sourceNodeId)
                 if (!terminalFlag.get() && !isDismissed && screenGeneration.get() == originatingGeneration) {
                     val navAction = buildPostActionNavigate(action)
                     if (navAction != null) {
@@ -451,26 +441,6 @@ private suspend fun ScreenPresentationSession.handleExternalUrlTap(
     )
 }
 
-private suspend fun ScreenPresentationSession.handleRequestReviewTap(
-    callId: String,
-    activity: Activity?,
-): ScreenActionDeliveryResult {
-    val startGen = screenGeneration.get()
-    val targetActivity = activity ?: currentHostActivity()
-    try {
-        reviewRequester(targetActivity)
-    } catch (e: CancellationException) {
-        throw e
-    } catch (_: Throwable) {
-        // Ignore review prompt failures so flow execution continues cleanly.
-    }
-    if (terminalFlag.get() || isDismissed || screenGeneration.get() != startGen) {
-        suppressedLateActionCount.incrementAndGet()
-        return ScreenActionDeliveryResult(callId, ScreenActionDeliveryStatus.STALE_SUPPRESSED)
-    }
-    return ScreenActionDeliveryResult(callId, ScreenActionDeliveryStatus.COMPLETED)
-}
-
 private fun buildPostActionNavigate(action: JsonObject): JsonObject? {
     val targetScreen = action["screen"].jsonString()?.takeIf { it.isNotBlank() }
     val targetFlow = action["flow"].jsonString()?.takeIf { it.isNotBlank() }
@@ -481,28 +451,6 @@ private fun buildPostActionNavigate(action: JsonObject): JsonObject? {
         if (targetScreen != null) put("screen", targetScreen)
         if (targetFlow != null) put("flow", targetFlow)
         put("stack", stack)
-    }
-}
-
-internal suspend fun defaultRequestPlayReview(activity: Activity?) {
-    if (activity == null || activity.isFinishing || activity.isDestroyed) return
-    try {
-        val manager = ReviewManagerFactory.create(activity)
-        val reviewInfo = manager.requestReviewFlow().awaitOrNull() ?: return
-        if (activity.isFinishing || activity.isDestroyed) return
-        manager.launchReviewFlow(activity, reviewInfo).awaitOrNull()
-    } catch (e: CancellationException) {
-        throw e
-    } catch (_: Throwable) {
-        // Ignore missing Play Services, non-Play devices, or Play review errors.
-    }
-}
-
-private suspend fun <T> Task<T>.awaitOrNull(): T? = suspendCancellableCoroutine { cont ->
-    addOnCompleteListener { task ->
-        if (cont.isActive) {
-            cont.resume(if (task.isSuccessful) task.result else null)
-        }
     }
 }
 

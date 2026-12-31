@@ -77,7 +77,6 @@ internal class ScreenPresentationSession(
     val placementKey: String? = null,
     val dismissOnPurchase: Boolean = true,
     private val globalEventListener: () -> ((String?, ScreenEvent) -> Unit)? = { AppActorUI.onEvent },
-    internal val reviewRequester: suspend (Activity?) -> Unit = ::defaultRequestPlayReview,
 ) {
     val isOfflineFallback: Boolean = prepared?.isOfflineFallback ?: false
     val stateStore: FlowStateStore = FlowStateStore(flow.state)
@@ -269,7 +268,6 @@ internal class ScreenPresentationSession(
     private var hostActivityRef: WeakReference<Activity>? = null
     private val consumedAutoNavigateScreens = ConcurrentHashMap.newKeySet<String>()
     private val activeAutoNavigateControllers = ConcurrentHashMap<String, AutoNavigateController>()
-    private val firedOnAppearScreenIds = mutableSetOf<String>()
 
     init {
         stateStore.selectedPackageId = selectedPackageKey
@@ -887,31 +885,6 @@ internal class ScreenPresentationSession(
         }
     }
 
-    internal fun isScreenForegroundActive(): Boolean =
-        !terminalFlag.get() && !isDismissed && isVisible && !isBackgrounded && !isCovered
-
-    internal fun shouldScheduleOnAppear(screenId: String): Boolean =
-        isScreenForegroundActive() &&
-            synchronized(firedOnAppearScreenIds) { screenId !in firedOnAppearScreenIds }
-
-    internal fun handleOnAppearFired(
-        screenId: String,
-        action: JsonObject,
-        expectedGeneration: Long,
-        activity: Activity? = null,
-    ): Job? {
-        if (!isScreenForegroundActive()) return null
-        if (NavigationStateMachine.activeScreenOf(navigationState) != screenId) return null
-        if (screenGeneration.get() != expectedGeneration) return null
-        val marked = synchronized(firedOnAppearScreenIds) { firedOnAppearScreenIds.add(screenId) }
-        if (!marked) return null
-        return launchTapAction(
-            action = action,
-            sourceNodeId = "$screenId:onAppear",
-            activity = activity,
-        )
-    }
-
     /**
      * Fires an `<AutoNavigate>` action once per visit for [screenId], evaluating its `<Route>` rules
      * against [conditionContext].
@@ -1061,7 +1034,6 @@ internal class ScreenPresentationSession(
             placementKey: String? = null,
             dismissOnPurchase: Boolean = true,
             globalEventListener: () -> ((String?, ScreenEvent) -> Unit)? = { AppActorUI.onEvent },
-            reviewRequester: suspend (Activity?) -> Unit = ::defaultRequestPlayReview,
         ): ScreenPresentationSession = ScreenPresentationSession(
             presentationId = UUID.randomUUID().toString(),
             flow = flow,
@@ -1086,7 +1058,6 @@ internal class ScreenPresentationSession(
             placementKey = placementKey,
             dismissOnPurchase = dismissOnPurchase,
             globalEventListener = globalEventListener,
-            reviewRequester = reviewRequester,
         )
     }
 }

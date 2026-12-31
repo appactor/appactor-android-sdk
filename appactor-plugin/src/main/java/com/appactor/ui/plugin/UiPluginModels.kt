@@ -24,14 +24,6 @@ import java.time.OffsetDateTime
 import java.util.Base64
 import java.util.Date
 
-internal enum class UiPluginPermissionStatus {
-    GRANTED,
-    DENIED,
-    CANCELLED,
-    RESTRICTED,
-    UNAVAILABLE,
-}
-
 @Serializable
 internal data class UiPluginError(
     val code: Int,
@@ -102,7 +94,6 @@ internal object UiPluginModels {
 
     const val EVENT_SCREEN_EVENT: String = "screen_event"
     const val EVENT_SCREEN_ACTION_REQUESTED: String = "screen_action_requested"
-    const val EVENT_SCREEN_PERMISSION_REQUESTED: String = "screen_permission_requested"
     const val EVENT_SCREEN_URL_OPEN_REQUESTED: String = "screen_url_open_requested"
 
     val CAPABILITIES: List<String> = listOf(
@@ -110,7 +101,6 @@ internal object UiPluginModels {
         "preview_presentation",
         "preload_placement",
         "custom_actions",
-        "permission_requests",
         "external_url_handler",
         "offline_fallbacks",
         "screen_events",
@@ -129,8 +119,6 @@ internal object UiPluginModels {
         "register_screen_action",
         "unregister_screen_action",
         "complete_screen_action",
-        "set_permission_handler_enabled",
-        "complete_permission_request",
         "set_url_opener_enabled",
         "complete_url_open",
         "recover_presentation",
@@ -377,15 +365,6 @@ internal object UiPluginModels {
         else -> throw UiPluginDecodeException("Unsupported action status '$status'.")
     }
 
-    fun parsePermissionStatus(status: String): UiPluginPermissionStatus = when (status) {
-        "granted" -> UiPluginPermissionStatus.GRANTED
-        "denied" -> UiPluginPermissionStatus.DENIED
-        "cancelled" -> UiPluginPermissionStatus.CANCELLED
-        "restricted" -> UiPluginPermissionStatus.RESTRICTED
-        "unavailable" -> UiPluginPermissionStatus.UNAVAILABLE
-        else -> throw UiPluginDecodeException("Unsupported permission status '$status'.")
-    }
-
     fun encodeBridgeInfo(): JsonObject = buildJsonObject {
         put("contract_version", CONTRACT_VERSION)
         put("sdk_version", AppActor.sdkVersion)
@@ -510,19 +489,6 @@ internal object UiPluginModels {
             put("screen_id", screenId?.let(::JsonPrimitive) ?: JsonNull)
             put("params", params)
             put("payload", payload?.let(::JsonPrimitive) ?: JsonNull)
-        }
-        return json.encodeToString(JsonObject.serializer(), body)
-    }
-
-    fun encodeScreenPermissionRequested(
-        callId: String,
-        permission: String,
-        screenId: String?,
-    ): String {
-        val body = buildJsonObject {
-            put("call_id", callId)
-            put("permission", permission)
-            put("screen_id", screenId?.let(::JsonPrimitive) ?: JsonNull)
         }
         return json.encodeToString(JsonObject.serializer(), body)
     }
