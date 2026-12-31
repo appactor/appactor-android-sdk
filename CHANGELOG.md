@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.18
+
+- Cross-fade replaced and reset screens over 500 ms. Push and back slide in the appropriate direction for the layout.
+- Respect reduced motion, keep bottom sheets separate and prevent outgoing screens from handling input during a transition.
+
 ## 0.1.17
 
 - Prioritize media for the first two screens or carousel pages during preload and presentation. Start up to three videos in parallel and continue later downloads in the background.

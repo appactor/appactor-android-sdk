@@ -96,6 +96,10 @@ internal class ScreenPresentationSession(
     val checkoutScope = CoroutineScope(checkoutJob + actionDispatcher)
 
     private val initialPresentation: String? = flow.screenById(initialScreenId)?.presentation
+    // A reset to the previous screen has the same stack as back, but a different transition.
+    internal var stackMotion: StackMotion = StackMotion.Dissolve
+        private set
+
     var navigationState: NavigationState by mutableStateOf(
         NavigationStateMachine.createNavigationState(
             entryScreenId = initialScreenId,
@@ -743,6 +747,13 @@ internal class ScreenPresentationSession(
                 activeAutoNavigateControllers.remove(previousScreenId)?.cancel()
                 consumedAutoNavigateScreens.remove(previousScreenId)
                 invalidateActiveCustomCalls()
+            }
+            if (navigationState.stack != result.state.stack) {
+                stackMotion = when {
+                    action.type == "back" -> StackMotion.Back
+                    action.stack == "reset" || action.stack == "replace" -> StackMotion.Dissolve
+                    else -> StackMotion.Push
+                }
             }
             navigationState = result.state
             if (!result.dismissedFlow && nextScreenId != null && nextScreenId != previousScreenId) {

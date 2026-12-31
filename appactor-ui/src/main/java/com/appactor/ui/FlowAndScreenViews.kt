@@ -1,5 +1,14 @@
 package com.appactor.ui
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedContentTransitionScope.SlideDirection
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
@@ -44,6 +53,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
@@ -74,6 +85,12 @@ import com.appactor.screens.jsonDouble
 import com.appactor.screens.jsonObj
 import com.appactor.screens.jsonString
 import kotlinx.coroutines.delay
+
+internal enum class StackMotion { Push, Back, Dissolve }
+
+private data class FlowPage(val id: String, val depth: Int, val motion: StackMotion)
+
+private const val DISSOLVE_MS = 500
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -127,20 +144,58 @@ internal fun FlowView(
     ) {
         Box(modifier = modifier.fillMaxSize()) {
             if (baseScreen != null) {
-                key(baseScreen.id) {
-                    CompositionLocalProvider(LocalContentActive provides (sheetScreen == null)) {
-                        ScreenView(
-                            screen = baseScreen,
-                            session = session,
-                            isDark = isDark,
-                            canGoBack = navState.stack.size > 1,
-                            isSheet = false,
-                            isActiveForAutoNavigate = sheetScreen == null &&
-                                session.isVisible &&
-                                !session.isBackgrounded &&
-                                !session.isCovered &&
-                                isBoundsVisible,
-                        )
+                val page = FlowPage(baseScreen.id, navState.stack.size, session.stackMotion)
+                AnimatedContent(
+                    targetState = page,
+                    contentKey = { it.id to it.depth },
+                    transitionSpec = {
+                        when {
+                            reduceMotion -> EnterTransition.None togetherWith ExitTransition.None
+                            targetState.motion == StackMotion.Dissolve -> {
+                                // Keep the old surface opaque under the incoming one to avoid a flash.
+                                fadeIn(tween(DISSOLVE_MS)) togetherWith fadeOut(snap(delayMillis = DISSOLVE_MS))
+                            }
+                            else -> {
+                                val direction = if (targetState.motion == StackMotion.Back) {
+                                    SlideDirection.End
+                                } else {
+                                    SlideDirection.Start
+                                }
+                                slideIntoContainer(direction, tween(300)) togetherWith
+                                    slideOutOfContainer(direction, tween(300))
+                            }
+                        }.using(null)
+                    },
+                    label = "AppActor flow navigation",
+                ) { frame ->
+                    val screen = session.flow.screenById(frame.id) ?: return@AnimatedContent
+                    val current = frame.id == page.id && frame.depth == page.depth
+                    val active = current && sheetScreen == null
+                    val interaction = if (current) Modifier else Modifier
+                        .clearAndSetSemantics { }
+                        .pointerInput(Unit) {
+                            awaitPointerEventScope {
+                                while (true) {
+                                    awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() }
+                                }
+                            }
+                        }
+                    Box(interaction) {
+                        CompositionLocalProvider(LocalContentActive provides active) {
+                            ScreenView(
+                                screen = screen,
+                                session = session,
+                                isDark = isDark,
+                                canGoBack = frame.depth > 1,
+                                isSheet = false,
+                                isCurrentPage = current,
+                                isActiveForAutoNavigate = active &&
+                                    session.isVisible &&
+                                    !session.isBackgrounded &&
+                                    !session.isCovered &&
+                                    isBoundsVisible,
+                            )
+                        }
                     }
                 }
             }
@@ -292,8 +347,9 @@ private fun ScreenView(
     canGoBack: Boolean,
     isSheet: Boolean,
     isActiveForAutoNavigate: Boolean,
+    isCurrentPage: Boolean = true,
 ) {
-    val autoNavigate = screen.autoNavigate
+    val autoNavigate = screen.autoNavigate.takeIf { isCurrentPage }
     if (autoNavigate != null) {
         val delayMs = AutoNavigateController.delayMsOf(autoNavigate)
         if (delayMs != null) {
@@ -331,8 +387,8 @@ private fun ScreenView(
     val focusRegistry = remember(screen.id) { FieldFocusRegistry() }
     val requestedField = session.requestedFocusFieldName
     val focusNonce = session.focusRequestNonce
-    LaunchedEffect(screen.id, focusNonce) {
-        if (focusNonce > 0L && requestedField != null) {
+    LaunchedEffect(screen.id, focusNonce, isCurrentPage) {
+        if (isCurrentPage && focusNonce > 0L && requestedField != null) {
             focusRegistry.requestFocus(requestedField)
         }
     }
