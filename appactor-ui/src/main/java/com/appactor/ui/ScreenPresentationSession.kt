@@ -272,7 +272,7 @@ internal class ScreenPresentationSession(
     internal fun captureStoreListeners(): (ScreenEvent) -> Unit {
         val listener = onEvent
         val global = globalEventListener()
-        return { event -> emitEvent(event, listener, global) }
+        return { event -> emitEvent(event, onEvent ?: listener, globalEventListener() ?: global) }
     }
 
     internal fun emitPresentedOnce() {
@@ -291,21 +291,24 @@ internal class ScreenPresentationSession(
         }
     }
 
-    // Only stored, named answers go to the host. Never include state variables or telemetry.
+    // The answer scope includes displayed defaults without committing them to the store.
     internal fun collectedAnswers(): Map<String, AppActorAttributeValue> = buildMap {
-        stateStore.snapshotBooleanAnswers().forEach { (name, value) -> put(name, AppActorAttributeValue.bool(value)) }
-        stateStore.snapshotNumberAnswers().forEach { (name, value) -> put(name, AppActorAttributeValue.number(value)) }
-        stateStore.snapshotFieldAnswers().forEach { (name, text) ->
-            if (text.isNotBlank()) put(name, AppActorAttributeValue.string(text))
-        }
-        for ((name, values) in stateStore.snapshotChoiceAnswers()) {
-            if (values.isEmpty()) continue
-            val answer = if (answerCatalog[name]?.select == "many" || values.size > 1) {
-                AppActorAttributeValue.stringArray(values)
-            } else {
-                AppActorAttributeValue.string(values.first())
+        for ((name, value) in conditionContext().answer.orEmpty()) {
+            when (value) {
+                is Boolean -> put(name, AppActorAttributeValue.bool(value))
+                is Double -> put(name, AppActorAttributeValue.number(value))
+                is String -> if (value.isNotBlank()) put(name, AppActorAttributeValue.string(value))
+                is List<*> -> {
+                    val values = value.filterIsInstance<String>()
+                    if (values.isEmpty()) continue
+                    // An includes condition can wrap even a single-select answer in a list.
+                    if (answerCatalog[name]?.select == "many" || values.size > 1) {
+                        put(name, AppActorAttributeValue.stringArray(values))
+                    } else {
+                        put(name, AppActorAttributeValue.string(values.first()))
+                    }
+                }
             }
-            put(name, answer)
         }
     }
 
@@ -735,12 +738,8 @@ internal class ScreenPresentationSession(
             val nextScreenId = NavigationStateMachine.activeScreenOf(result.state)
             val nextBaseScreenId = result.state.stack.lastOrNull()
             val nextSheetScreenId = result.state.sheet
-            if ((action.type == "navigate" || action.type == "openSheet") &&
-                (previousScreenId != nextScreenId || result.dismissedFlow)
-            ) {
-                persistActiveScreenDefaults(persistScalars = true)
-            }
             if (previousScreenId != null && previousScreenId != nextScreenId) {
+                persistActiveScreenDefaults(persistScalars = true)
                 activeAutoNavigateControllers.remove(previousScreenId)?.cancel()
                 consumedAutoNavigateScreens.remove(previousScreenId)
                 invalidateActiveCustomCalls()

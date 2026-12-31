@@ -47,6 +47,7 @@ internal suspend fun ScreenRepository.areAllNonBlockedEntriesVerified(
     manifest: PublicScreenManifest,
     preferredLocales: List<String>,
     blockedLower: Set<String>,
+    skipIncompatible: Boolean = false,
 ): Boolean {
     if (manifest.entries.isEmpty()) return true
     return withContext(Dispatchers.IO) {
@@ -61,7 +62,7 @@ internal suspend fun ScreenRepository.areAllNonBlockedEntriesVerified(
                     supportedCapabilities = supportedCapabilities,
                 ) != null
             ) {
-                return@all false
+                return@all skipIncompatible
             }
             val locale = ScreenLocaleResolver.resolve(preferredLocales, entry.artifacts.keys)
             val artifact = entry.artifacts[locale.language] ?: return@all false
@@ -75,7 +76,7 @@ internal suspend fun ScreenRepository.downloadAndVerifyMissingEntryPacks(
     preferredLocales: List<String>,
     blockedLower: Set<String>,
     startEpoch: Long,
-    bestEffort: Boolean,
+    skipIncompatible: Boolean,
 ): ScreenOperationResult.Failure? {
     for (entry in manifest.entries.values) {
         if (operationEpochProvider() != startEpoch) {
@@ -89,25 +90,22 @@ internal suspend fun ScreenRepository.downloadAndVerifyMissingEntryPacks(
             supportedCapabilities = supportedCapabilities,
         )
         if (incompatible != null) {
-            if (bestEffort) continue
+            if (skipIncompatible) continue
             return ScreenOperationResult.Failure(incompatible)
         }
 
         val locale = ScreenLocaleResolver.resolve(preferredLocales, entry.artifacts.keys)
         val artifact = entry.artifacts[locale.language]
-        if (artifact == null) {
-            if (bestEffort) continue
-            return ScreenOperationResult.Failure(ScreenError.Failed("Missing artifact for ${locale.language}"))
-        }
+            ?: return ScreenOperationResult.Failure(ScreenError.Failed("Missing artifact for ${locale.language}"))
 
         val cached = withContext(Dispatchers.IO) { casStore.get(artifact.jsonSha256) }
         if (cached != null) continue
 
         val packBaseUrl = manifest.packBaseUrl
-            ?: return if (bestEffort) null else ScreenOperationResult.Failure(ScreenError.Failed("Manifest packBaseUrl missing"))
+            ?: return ScreenOperationResult.Failure(ScreenError.Failed("Manifest packBaseUrl missing"))
 
         val downloaded = getOrStartPackFetch(packBaseUrl, artifact, preferredLocales).await()
-        if (!bestEffort && downloaded is ScreenOperationResult.Failure) {
+        if (downloaded is ScreenOperationResult.Failure) {
             return downloaded
         }
     }
@@ -120,7 +118,7 @@ internal suspend fun ScreenRepository.promotePendingManifestIfNeeded(
     startEpoch: Long,
     preferredLocales: List<String>,
     failOnSuperseded: Boolean,
-    bestEffort: Boolean = false,
+    skipIncompatible: Boolean = false,
 ): ScreenOperationResult.Failure? = manifestMutex.withLock {
     if (operationEpochProvider() != startEpoch) {
         return@withLock ScreenOperationResult.Failure(ScreenError.Skipped("epoch_changed"))
@@ -138,16 +136,14 @@ internal suspend fun ScreenRepository.promotePendingManifestIfNeeded(
             null
         }
     }
-    if (!bestEffort) {
-        val blockedLower = withContext(Dispatchers.IO) {
-            effectiveBlockedIds(startEpoch, snapshot.manifest)
-        }
-        if (!areAllNonBlockedEntriesVerified(snapshot.manifest, preferredLocales, blockedLower)) {
-            return@withLock if (failOnSuperseded) {
-                ScreenOperationResult.Failure(ScreenError.Failed("Manifest entries incomplete after verification"))
-            } else {
-                null
-            }
+    val blockedLower = withContext(Dispatchers.IO) {
+        effectiveBlockedIds(startEpoch, snapshot.manifest)
+    }
+    if (!areAllNonBlockedEntriesVerified(snapshot.manifest, preferredLocales, blockedLower, skipIncompatible)) {
+        return@withLock if (failOnSuperseded) {
+            ScreenOperationResult.Failure(ScreenError.Failed("Manifest entries incomplete after verification"))
+        } else {
+            null
         }
     }
     try {
@@ -222,7 +218,7 @@ internal suspend fun ScreenRepository.verifyAndPromoteManifestCandidate(
     candidate: ManifestCandidate,
     preferredLocales: List<String>,
     startEpoch: Long,
-    bestEffort: Boolean = false,
+    skipIncompatible: Boolean = false,
 ): ScreenOperationResult<ManifestCandidate> {
     val blockedLower = withContext(Dispatchers.IO) {
         effectiveBlockedIds(startEpoch, candidate.snapshot.manifest)
@@ -232,7 +228,7 @@ internal suspend fun ScreenRepository.verifyAndPromoteManifestCandidate(
         preferredLocales = preferredLocales,
         blockedLower = blockedLower,
         startEpoch = startEpoch,
-        bestEffort = bestEffort,
+        skipIncompatible = skipIncompatible,
     )?.let { return it }
 
     if (candidate.fromPending) {
@@ -242,7 +238,7 @@ internal suspend fun ScreenRepository.verifyAndPromoteManifestCandidate(
             startEpoch = startEpoch,
             preferredLocales = preferredLocales,
             failOnSuperseded = true,
-            bestEffort = bestEffort,
+            skipIncompatible = skipIncompatible,
         )?.let { return it }
     }
     return ScreenOperationResult.Success(candidate.copy(fromPending = false))
@@ -286,12 +282,18 @@ internal suspend fun ScreenRepository.triggerBackgroundManifestRefresh(preferred
     backgroundScope.launch {
         val fetched = deferred.await()
         if (fetched is ScreenOperationResult.Success) {
-            verifyAndPromoteManifestCandidate(
+            val result = verifyAndPromoteManifestCandidate(
                 candidate = fetched.value,
                 preferredLocales = preferredLocales,
                 startEpoch = startEpoch,
-                bestEffort = true,
+                skipIncompatible = true,
             )
+            if (result is ScreenOperationResult.Failure) {
+                // Pack reads prefer pending manifests. Don't retry a failed refresh ahead of the cache.
+                manifestMutex.withLock {
+                    if (pendingManifest?.snapshot === fetched.value.snapshot) pendingManifest = null
+                }
+            }
         }
     }
 }
@@ -553,7 +555,7 @@ internal suspend fun ScreenRepository.fetchAndVerifyManifest(
             // existing valid, unexpired, complete active generation.
             val previousValid = validManifestUnlocked(startEpoch, nowEpochSecondsProvider())
             previousValid == null ||
-                !areAllNonBlockedEntriesVerified(previousValid.manifest, preferredLocales, mergedBlocked) ||
+                !areAllNonBlockedEntriesVerified(previousValid.manifest, preferredLocales, mergedBlocked, skipIncompatible = true) ||
                 newComplete
         } else {
             newComplete
@@ -587,7 +589,6 @@ internal suspend fun ScreenRepository.fetchAndVerifyManifest(
 
     earlyFailure?.let { return it }
 
-    // Share only the catalog request. Background warmup tolerates missing packs,
-    // while explicit verification still requires a complete CAS generation.
+    // Share only the catalog request. Only background refresh may skip incompatible entries.
     return ScreenOperationResult.Success(ManifestCandidate(snapshot, fetchSeq, fromPending = staged))
 }

@@ -1411,6 +1411,52 @@ class AppActorUiPresentationTest {
     }
 
     @Test
+    fun `reloading the same placement sends terminal events only to the previous callback`() = runBlocking {
+        val prepared = (newCoordinator {}.presentPlacement("paywall", preferredLocales = listOf("en-US"))
+            as ScreenOperationResult.Success).value
+        val dispatcher = StandardTestDispatcher()
+        val first = ScreenPresentationSession(
+            prepared.presentationId, sampleFlow(), prepared, apiKey,
+            impressionDispatcher = dispatcher, mainDispatcher = dispatcher,
+        )
+        val generation = mutableStateOf(1L)
+        val oldEvents = mutableListOf<ScreenEvent>()
+        val newEvents = mutableListOf<ScreenEvent>()
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        try {
+            controller.get().setContent {
+                val load = generation.value
+                val events = if (load == 1L) oldEvents else newEvents
+                AppActorScreenContent(
+                    placementKey = "paywall",
+                    loadGeneration = load,
+                    onEvent = { events.add(it) },
+                    prepareSession = { _, _, _, _, _, listener ->
+                        val session = if (load == 1L) first else ScreenPresentationSession.local(sampleFlow())
+                        session.onEvent = listener
+                        com.appactor.ui.ScreenOperationResult.Success(session)
+                    },
+                )
+            }
+            layoutAndFindRoot(controller)
+            first.onContentRendered()
+            dispatcher.scheduler.runCurrent()
+            assertTrue(first.hasCommittedImpression)
+            first.setFieldValue("name", "Ada")
+            generation.value++
+            layoutAndFindRoot(controller)
+
+            assertEquals(listOf(
+                ScreenEvent.AnswersCollected(mapOf("name" to AppActorAttributeValue.string("Ada"))),
+                ScreenEvent.Dismissed,
+            ), oldEvents.takeLast(2))
+            assertFalse(newEvents.any { it is ScreenEvent.AnswersCollected || it == ScreenEvent.Dismissed })
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
     fun `embedded back handler ignores a zero sized view even during checkout`() {
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
         val activity = controller.get()

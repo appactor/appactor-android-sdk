@@ -478,6 +478,44 @@ class AppActorUiInputsAndControlsTest {
     }
 
     @Test
+    fun `collected answers include active and visited defaults until overridden`() {
+        val flow = ResolvedFlowDecoder.decode(
+            """
+            {
+              "type":"Flow","schemaVersion":"1.0","compilerDigest":"defaults","minSdkVersion":"0.0.1",
+              "id":"defaults","language":"en","direction":"ltr","entry":"home","screens":[
+                {"type":"Screen","id":"home","body":{"type":"ScreenBody","child":{
+                  "type":"ChoiceGroup","name":"plan","select":"one",
+                  "children":[{"type":"Choice","value":"pro","selectedByDefault":true}]
+                }}},
+                {"type":"Screen","id":"settings","body":{"type":"ScreenBody","child":{"type":"Column","children":[
+                  {"type":"Switch","name":"alerts","defaultValue":true},
+                  {"type":"Slider","name":"score","step":5,"defaultValue":7},
+                  {"type":"Picker","name":"language","defaultValue":"tr","options":[{"value":"tr","label":"Türkçe"}]}
+                ]}}}
+              ]
+            }
+            """.trimIndent(),
+        )
+        val session = ScreenPresentationSession.local(flow)
+        val plan = mapOf("plan" to AppActorAttributeValue.string("pro"))
+        assertEquals(plan, session.collectedAnswers())
+        assertNull(session.stateStore.getChoiceAnswer("plan"))
+        session.applyNavigationAction(NavigationAction("navigate", "settings"))
+        val defaults = plan + mapOf(
+            "alerts" to AppActorAttributeValue.bool(true),
+            "score" to AppActorAttributeValue.number(5),
+            "language" to AppActorAttributeValue.string("tr"),
+        )
+        assertEquals(defaults, session.collectedAnswers())
+        session.setBooleanInput("alerts", null, false)
+        session.applyNavigationAction(NavigationAction("back"))
+        assertEquals(defaults + ("alerts" to AppActorAttributeValue.bool(false)), session.collectedAnswers())
+        session.setChoiceSelection("plan", emptyList())
+        assertFalse("plan" in session.collectedAnswers())
+    }
+
+    @Test
     fun `untouched ChoiceGroup and Picker defaults persist for routing and respect explicit clears`() {
         val flow = ResolvedFlowDecoder.decode(
             """

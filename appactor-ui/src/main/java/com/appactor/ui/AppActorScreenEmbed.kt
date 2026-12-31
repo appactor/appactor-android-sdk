@@ -19,6 +19,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -98,10 +99,11 @@ internal fun AppActorScreenContent(
     val currentAttributes by rememberUpdatedState(attributes)
     val currentTimeoutMs by rememberUpdatedState(timeoutMs)
     val currentDismissOnPurchase by rememberUpdatedState(dismissOnPurchase)
-    val currentOnEvent by rememberUpdatedState(onEvent)
     val currentOnError by rememberUpdatedState(onError)
 
     val currentInputKey = "$placementKey\u0000$dismissOnPurchase\u0000$loadGeneration"
+    // Disposal can emit terminal events after the next load has composed.
+    val currentOnEvent by key(currentInputKey) { rememberUpdatedState(onEvent) }
     var savedPresentationId by rememberSaveable(currentInputKey) {
         mutableStateOf<String?>(null)
     }

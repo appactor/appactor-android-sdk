@@ -1506,7 +1506,7 @@ class AppActorUiActionsAndCheckoutTest {
     }
 
     @Test
-    fun `checkout launched from button survives Activity recreation`() = runTest {
+    fun `checkout survives Activity recreation and delivers to the new listeners`() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val purchaseStarted = CompletableDeferred<Unit>()
         val releasePurchase = CompletableDeferred<ScreenPurchaseOutcome>()
@@ -1576,7 +1576,13 @@ class AppActorUiActionsAndCheckoutTest {
             }
             """.trimIndent(),
         )
+        val oldEvents = mutableListOf<ScreenEvent>()
+        val newEvents = mutableListOf<ScreenEvent>()
+        val globalEvents = mutableListOf<ScreenEvent>()
+        var global: (String?, ScreenEvent) -> Unit = { _, event -> oldEvents.add(event) }
         val session = ScreenPresentationSession.local(
+            onEvent = { oldEvents.add(it) },
+            globalEventListener = { global },
             flow = flow,
             checkoutGateway = gateway,
             mainDispatcher = dispatcher,
@@ -1605,9 +1611,15 @@ class AppActorUiActionsAndCheckoutTest {
         assertTrue(session.isStoreBusy)
 
         // Complete purchase after rotation completes.
-        releasePurchase.complete(ScreenPurchaseOutcome.Success("annual", "pro_annual", "GPA.1", setOf("pro")))
+        session.onEvent = { newEvents.add(it) }
+        global = { _, event -> globalEvents.add(event) }
+        val outcome = ScreenPurchaseOutcome.Success("annual", "pro_annual", "GPA.1", setOf("pro"))
+        releasePurchase.complete(outcome)
         runCurrent()
-        assertEquals(ScreenPurchaseOutcome.Success("annual", "pro_annual", "GPA.1", setOf("pro")), session.lastPurchaseOutcome)
+        assertEquals(outcome, session.lastPurchaseOutcome)
+        assertFalse(oldEvents.any { it is ScreenEvent.Purchase })
+        assertEquals(ScreenEvent.Purchase(outcome), newEvents.filterIsInstance<ScreenEvent.Purchase>().single())
+        assertEquals(newEvents, globalEvents)
         assertFalse(session.isStoreBusy)
     }
 

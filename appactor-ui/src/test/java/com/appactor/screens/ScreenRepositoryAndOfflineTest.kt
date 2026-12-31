@@ -1305,14 +1305,13 @@ class ScreenRepositoryAndOfflineTest {
     }
 
     @Test
-    fun `background refresh skips incompatible and missing packs and promotes healthy screens`() = runBlocking {
+    fun `background refresh skips only incompatible packs and promotes healthy screens`() = runBlocking {
         val path = "/v1/public/catalog/${ScreenTestFixtures.pkHash}/screens/production/manifest"
         val (missing, _) = ScreenTestFixtures.buildArtifact("en-US", "missing".toByteArray())
         val (healthy, gzip) = ScreenTestFixtures.buildArtifact("en-US", "{}".toByteArray())
         val entries = """{
             "future":${ScreenTestFixtures.entryJson(missing, minSdkVersion = "999.0.0")},
             "unsupported":${ScreenTestFixtures.entryJson(missing, capabilities = listOf("unknown@1"))},
-            "missing":${ScreenTestFixtures.entryJson(missing)},
             "healthy":${ScreenTestFixtures.entryJson(healthy)}
         }"""
         for (generation in 1..2) {
@@ -1323,7 +1322,6 @@ class ScreenRepositoryAndOfflineTest {
             signer.catalogHeaders(path, body).forEach { (k, v) -> response.addHeader(k, v) }
             server.enqueue(response)
         }
-        server.enqueue(MockResponse().setResponseCode(404))
         server.enqueue(MockResponse().setBody(Buffer().write(gzip)))
         val repo = ScreenRepository(
             tempDir, ScreenTestFixtures.API_KEY, baseUrl = baseUrl(), keyring = signer.keyring,
@@ -1336,6 +1334,39 @@ class ScreenRepositoryAndOfflineTest {
         assertEquals(2, repo.manifestStore.loadForRevalidation()?.manifest?.generation)
         assertArrayEquals("{}".toByteArray(), repo.casStore.get(healthy.jsonSha256))
         assertTrue(repo.loadScreenPack("future", listOf("en-US")) is ScreenOperationResult.Failure)
+        assertEquals(3, server.requestCount)
+    }
+
+    @Test
+    fun `background refresh keeps the cached generation when a compatible pack returns 503`() = runBlocking {
+        val path = "/v1/public/catalog/${ScreenTestFixtures.pkHash}/screens/production/manifest"
+        val locales = listOf("en-US")
+        for (generation in 1..2) {
+            val (artifact, gzip) = ScreenTestFixtures.buildArtifact("en-US", """{"gen":$generation}""".toByteArray())
+            val body = ScreenTestFixtures.manifestEnvelopeJson(
+                generation = generation, packBaseUrl = baseUrl(),
+                entriesJson = """{"paywall":${ScreenTestFixtures.entryJson(artifact)}}""",
+            )
+            val response = MockResponse().setBody(body)
+            signer.catalogHeaders(path, body).forEach { (k, v) -> response.addHeader(k, v) }
+            server.enqueue(response)
+            val pack = if (generation == 1) MockResponse().setBody(Buffer().write(gzip)) else MockResponse().setResponseCode(503)
+            server.enqueue(pack)
+        }
+        val repo = ScreenRepository(
+            tempDir, ScreenTestFixtures.API_KEY, baseUrl = baseUrl(), keyring = signer.keyring,
+            allowInsecureLocalhost = true, backgroundScope = scope,
+        )
+        assertTrue(repo.loadScreenPack("paywall", locales) is ScreenOperationResult.Success)
+        repo.triggerBackgroundManifestRefresh(locales)
+        scope.coroutineContext.job.children.toList().joinAll()
+
+        assertEquals(4, server.requestCount)
+        assertEquals(1, repo.currentValidManifest()?.manifest?.generation)
+        assertEquals(1, repo.manifestStore.loadForRevalidation()?.manifest?.generation)
+        val pack = (repo.loadScreenPack("paywall", locales) as ScreenOperationResult.Success).value
+        assertTrue(pack.fromCache)
+        assertArrayEquals("""{"gen":1}""".toByteArray(), pack.jsonBytes)
         assertEquals(4, server.requestCount)
     }
 
