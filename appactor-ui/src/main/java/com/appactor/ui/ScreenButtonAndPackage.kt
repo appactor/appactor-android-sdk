@@ -101,9 +101,10 @@ internal fun RenderButton(
 
     val props = node.properties
     val enabled = props["enabled"].jsonBool() != false
-    val waits = props["waits"].jsonBool() == true
     val onTap = props["onTap"].jsonObj()
-    val tapType = onTap?.get("type").jsonString()
+    val tapType = onTap?.tapActionType()
+    val customNavigation = tapType == "customAction" && onTap?.hasPostActionTarget() == true
+    val waits = props["waits"].jsonBool() ?: customNavigation
     val sourceNodeId = props["id"].jsonString()?.takeIf { it.isNotBlank() } ?: nodeKey
     val a11yLabel = props["accessibilityLabel"].jsonString()?.takeIf { it.isNotBlank() }
     val pressScaleTarget = (props["pressScale"].jsonDouble()?.toFloat() ?: 1f).coerceIn(0.94f, 1f)
@@ -116,7 +117,7 @@ internal fun RenderButton(
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     var isInViewport by remember(nodeKey) { mutableStateOf(true) }
 
-    val isGatedNavigate = waits && tapType == "navigate"
+    val isGatedNavigate = waits && (tapType == "navigate" || customNavigation)
     // Observe reactive revisions so gates, store busy state, and selection stay live.
     session?.stateRevision
     val pendingGateIssues = if (isGatedNavigate && session != null) {
@@ -188,11 +189,10 @@ internal fun RenderButton(
     val isNodeInteractive = entranceVisible &&
         parentInteractive &&
         !isStaticallyInvisible(visualNode, LocalSequenceFrameState.current)
-    val clickAllowed = enabled && isNodeInteractive && onTap != null && !isThisButtonBusy && !isStoreBlocked
+    val clickAllowed = enabled && isNodeInteractive && tapType != null && !isThisButtonBusy && !isStoreBlocked
     val onActivate: () -> Unit = {
-        if (isNodeInteractive && onTap != null && !isThisButtonBusy && !isStoreBlocked) {
-            val resolvedTapType = onTap["type"].jsonString()
-            if (resolvedTapType != "haptic") {
+        if (clickAllowed && onTap != null) {
+            if (tapType != "haptic") {
                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
             }
             if (session != null) {
@@ -531,7 +531,7 @@ internal fun actionBusyKey(
 ): String? = when (tapType) {
     "purchase" -> "purchase:${packageKey.orEmpty()}"
     "restore" -> "restore"
-    "customAction", "action" -> "action:$nodeKey"
+    "customAction" -> "action:$nodeKey"
     else -> null
 }
 
