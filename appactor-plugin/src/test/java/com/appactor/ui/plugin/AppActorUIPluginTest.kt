@@ -657,20 +657,32 @@ class AppActorUIPluginTest {
         val events = listOf(
             ScreenEvent.Presented to """{"presentation_id":"p1","type":"presented"}""",
             ScreenEvent.Dismissed to """{"presentation_id":"p1","type":"dismissed"}""",
-            ScreenEvent.Purchase(ScreenPurchaseOutcome.Success(setOf("z", "a"), "sku_1")) to
-                """{"presentation_id":"p1","type":"purchase","package_key":null,"transaction_id":null,"outcome":"success","product_id":"sku_1","active_entitlement_keys":["a","z"],"code":null,"message":null}""",
-            ScreenEvent.Purchase(ScreenPurchaseOutcome.Queued("sku_2")) to
-                """{"presentation_id":"p1","type":"purchase","package_key":null,"transaction_id":null,"outcome":"queued","product_id":"sku_2","active_entitlement_keys":null,"code":null,"message":null}""",
-            ScreenEvent.Purchase(ScreenPurchaseOutcome.Pending) to
-                """{"presentation_id":"p1","type":"purchase","package_key":null,"transaction_id":null,"outcome":"pending","product_id":null,"active_entitlement_keys":null,"code":null,"message":null}""",
-            ScreenEvent.Purchase(ScreenPurchaseOutcome.Cancelled) to
-                """{"presentation_id":"p1","type":"purchase","package_key":null,"transaction_id":null,"outcome":"cancelled","product_id":null,"active_entitlement_keys":null,"code":null,"message":null}""",
-            ScreenEvent.Purchase(ScreenPurchaseOutcome.Failed("declined", "E_PAY")) to
-                """{"presentation_id":"p1","type":"purchase","package_key":null,"transaction_id":null,"outcome":"failed","product_id":null,"active_entitlement_keys":null,"code":"E_PAY","message":"declined"}""",
-            ScreenEvent.Restore(ScreenRestoreOutcome.Success(setOf("pro"))) to
-                """{"presentation_id":"p1","type":"restore","outcome":"success","active_entitlement_count":1,"active_entitlement_keys":["pro"],"message":null}""",
+            ScreenEvent.Purchase(ScreenPurchaseOutcome.Success("annual", "sku", "GPA.123", setOf("pro", "ads"))) to
+                """{"presentation_id":"p1","type":"purchase","outcome":"success","package_key":"annual","product_id":"sku","transaction_id":"GPA.123","active_entitlement_keys":["ads","pro"],"code":null,"message":null}""",
+            ScreenEvent.Purchase(ScreenPurchaseOutcome.Success("annual", "sku", null, emptySet())) to
+                """{"presentation_id":"p1","type":"purchase","outcome":"success","package_key":"annual","product_id":"sku","transaction_id":null,"active_entitlement_keys":[],"code":null,"message":null}""",
+            ScreenEvent.Purchase(ScreenPurchaseOutcome.Queued("annual", "sku", "GPA.124")) to
+                """{"presentation_id":"p1","type":"purchase","outcome":"queued","package_key":"annual","product_id":"sku","transaction_id":"GPA.124","active_entitlement_keys":null,"code":null,"message":null}""",
+            ScreenEvent.Purchase(ScreenPurchaseOutcome.Queued("annual", "sku", null, emptySet())) to
+                """{"presentation_id":"p1","type":"purchase","outcome":"queued","package_key":"annual","product_id":"sku","transaction_id":null,"active_entitlement_keys":[],"code":null,"message":null}""",
+            ScreenEvent.Purchase(ScreenPurchaseOutcome.Queued("annual", "sku", "GPA.125", setOf("pro", "ads"))) to
+                """{"presentation_id":"p1","type":"purchase","outcome":"queued","package_key":"annual","product_id":"sku","transaction_id":"GPA.125","active_entitlement_keys":["ads","pro"],"code":null,"message":null}""",
+            ScreenEvent.Purchase(ScreenPurchaseOutcome.Pending("annual", "sku")) to
+                """{"presentation_id":"p1","type":"purchase","outcome":"pending","package_key":"annual","product_id":"sku","transaction_id":null,"active_entitlement_keys":null,"code":null,"message":null}""",
+            ScreenEvent.Purchase(ScreenPurchaseOutcome.Cancelled("annual", "sku")) to
+                """{"presentation_id":"p1","type":"purchase","outcome":"cancelled","package_key":"annual","product_id":"sku","transaction_id":null,"active_entitlement_keys":null,"code":null,"message":null}""",
+            ScreenEvent.Purchase(ScreenPurchaseOutcome.Failed("annual", "sku", "declined", "PurchaseFailed")) to
+                """{"presentation_id":"p1","type":"purchase","outcome":"failed","package_key":"annual","product_id":"sku","transaction_id":null,"active_entitlement_keys":null,"code":"PurchaseFailed","message":"declined"}""",
+            ScreenEvent.Purchase(ScreenPurchaseOutcome.Failed("annual", null, "unavailable")) to
+                """{"presentation_id":"p1","type":"purchase","outcome":"failed","package_key":"annual","product_id":null,"transaction_id":null,"active_entitlement_keys":null,"code":null,"message":"unavailable"}""",
+            ScreenEvent.Restore(ScreenRestoreOutcome.Success(setOf("pro", "ads"))) to
+                """{"presentation_id":"p1","type":"restore","outcome":"success","active_entitlement_count":2,"active_entitlement_keys":["ads","pro"],"code":null,"message":null}""",
+            ScreenEvent.Restore(ScreenRestoreOutcome.Success(emptySet())) to
+                """{"presentation_id":"p1","type":"restore","outcome":"success","active_entitlement_count":0,"active_entitlement_keys":[],"code":null,"message":null}""",
+            ScreenEvent.Restore(ScreenRestoreOutcome.Failed("offline", "Network")) to
+                """{"presentation_id":"p1","type":"restore","outcome":"failed","active_entitlement_count":null,"active_entitlement_keys":null,"code":"Network","message":"offline"}""",
             ScreenEvent.Restore(ScreenRestoreOutcome.Failed("offline")) to
-                """{"presentation_id":"p1","type":"restore","outcome":"failed","active_entitlement_count":null,"active_entitlement_keys":null,"message":"offline"}""",
+                """{"presentation_id":"p1","type":"restore","outcome":"failed","active_entitlement_count":null,"active_entitlement_keys":null,"code":null,"message":"offline"}""",
             ScreenEvent.CustomAction("login_tapped", "home") to
                 """{"presentation_id":"p1","type":"custom_action","name":"login_tapped","payload":"home"}""",
             ScreenEvent.CustomAction("skip", null) to
@@ -692,7 +704,7 @@ class AppActorUIPluginTest {
             assertEquals(parse(expected), encoded)
             when (event) {
                 is ScreenEvent.Purchase -> assertEquals(9, encoded.size)
-                is ScreenEvent.Restore -> assertEquals(6, encoded.size)
+                is ScreenEvent.Restore -> assertEquals(7, encoded.size)
                 else -> Unit
             }
         }

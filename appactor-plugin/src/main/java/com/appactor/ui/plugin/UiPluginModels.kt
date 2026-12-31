@@ -372,6 +372,9 @@ internal object UiPluginModels {
         put("capabilities", JsonArray(CAPABILITIES.map(::JsonPrimitive)))
     }
 
+    private fun entitlementKeys(keys: Set<String>?): JsonElement =
+        keys?.let { JsonArray(it.sorted().map(::JsonPrimitive)) } ?: JsonNull
+
     fun encodeScreenEvent(presentationId: String, event: ScreenEvent): String {
         val payload = buildJsonObject {
             put("presentation_id", presentationId)
@@ -380,48 +383,21 @@ internal object UiPluginModels {
                 ScreenEvent.Dismissed -> put("type", "dismissed")
                 is ScreenEvent.Purchase -> {
                     put("type", "purchase")
-                    put("package_key", JsonNull)
-                    put("transaction_id", JsonNull)
-                    when (val outcome = event.outcome) {
-                        is ScreenPurchaseOutcome.Success -> {
-                            put("outcome", "success")
-                            put("product_id", outcome.productId?.let(::JsonPrimitive) ?: JsonNull)
-                            put(
-                                "active_entitlement_keys",
-                                JsonArray(outcome.activeEntitlementKeys.sorted().map(::JsonPrimitive)),
-                            )
-                            put("code", JsonNull)
-                            put("message", JsonNull)
-                        }
-                        is ScreenPurchaseOutcome.Queued -> {
-                            put("outcome", "queued")
-                            put("product_id", outcome.productId?.let(::JsonPrimitive) ?: JsonNull)
-                            put("active_entitlement_keys", JsonNull)
-                            put("code", JsonNull)
-                            put("message", JsonNull)
-                        }
-                        ScreenPurchaseOutcome.Pending -> {
-                            put("outcome", "pending")
-                            put("product_id", JsonNull)
-                            put("active_entitlement_keys", JsonNull)
-                            put("code", JsonNull)
-                            put("message", JsonNull)
-                        }
-                        ScreenPurchaseOutcome.Cancelled -> {
-                            put("outcome", "cancelled")
-                            put("product_id", JsonNull)
-                            put("active_entitlement_keys", JsonNull)
-                            put("code", JsonNull)
-                            put("message", JsonNull)
-                        }
-                        is ScreenPurchaseOutcome.Failed -> {
-                            put("outcome", "failed")
-                            put("product_id", JsonNull)
-                            put("active_entitlement_keys", JsonNull)
-                            put("code", outcome.code?.let(::JsonPrimitive) ?: JsonNull)
-                            put("message", outcome.message)
-                        }
+                    val outcome = event.outcome
+                    val status = when (outcome) {
+                        is ScreenPurchaseOutcome.Success -> "success"
+                        is ScreenPurchaseOutcome.Queued -> "queued"
+                        is ScreenPurchaseOutcome.Pending -> "pending"
+                        is ScreenPurchaseOutcome.Cancelled -> "cancelled"
+                        is ScreenPurchaseOutcome.Failed -> "failed"
                     }
+                    put("outcome", status)
+                    put("package_key", outcome.packageKey)
+                    put("product_id", outcome.productId)
+                    put("transaction_id", outcome.transactionId)
+                    put("active_entitlement_keys", entitlementKeys(outcome.activeEntitlementKeys))
+                    put("code", outcome.code)
+                    put("message", outcome.message)
                 }
                 is ScreenEvent.Restore -> {
                     put("type", "restore")
@@ -429,16 +405,15 @@ internal object UiPluginModels {
                         is ScreenRestoreOutcome.Success -> {
                             put("outcome", "success")
                             put("active_entitlement_count", outcome.activeEntitlementKeys.size)
-                            put(
-                                "active_entitlement_keys",
-                                JsonArray(outcome.activeEntitlementKeys.sorted().map(::JsonPrimitive)),
-                            )
+                            put("active_entitlement_keys", entitlementKeys(outcome.activeEntitlementKeys))
+                            put("code", JsonNull)
                             put("message", JsonNull)
                         }
                         is ScreenRestoreOutcome.Failed -> {
                             put("outcome", "failed")
                             put("active_entitlement_count", JsonNull)
                             put("active_entitlement_keys", JsonNull)
+                            put("code", outcome.code)
                             put("message", outcome.message)
                         }
                     }

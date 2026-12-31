@@ -214,7 +214,7 @@ class AppActorUiPublicSurfaceTest {
                     resolved: ResolvedCheckoutPackage,
                     expectedPricingPhases: List<AppActorPricingPhase>,
                     screenContext: AppActorScreensScreenContext?,
-                ): ScreenPurchaseOutcome = ScreenPurchaseOutcome.Cancelled
+                ): ScreenPurchaseOutcome = ScreenPurchaseOutcome.Cancelled(resolved.lookupKey, resolved.productId)
 
                 override suspend fun restore(): ScreenRestoreOutcome =
                     ScreenRestoreOutcome.Success(setOf("pro"))
@@ -751,7 +751,7 @@ class AppActorUiPublicSurfaceTest {
 
         fun createSession(
             dismissOnPurchase: Boolean,
-            purchaseOutcome: ScreenPurchaseOutcome = ScreenPurchaseOutcome.Cancelled,
+            purchaseOutcome: ScreenPurchaseOutcome = ScreenPurchaseOutcome.Cancelled("annual", "pro_annual"),
             restoreOutcome: ScreenRestoreOutcome = ScreenRestoreOutcome.Success(emptySet()),
             onEvent: ((ScreenEvent) -> Unit)? = null,
         ): ScreenPresentationSession = ScreenPresentationSession.local(
@@ -782,8 +782,9 @@ class AppActorUiPublicSurfaceTest {
 
         // Auto-dismissing outcomes: event fires BEFORE Dismissed with store lock released.
         for (outcome in listOf(
-            ScreenPurchaseOutcome.Success(setOf("pro"), "pro_annual"),
-            ScreenPurchaseOutcome.Queued("pro_annual"),
+            ScreenPurchaseOutcome.Success("annual", "pro_annual", "GPA.1", setOf("pro")),
+            ScreenPurchaseOutcome.Queued("annual", "pro_annual"),
+            ScreenPurchaseOutcome.Queued("annual", "pro_annual", "GPA.2", emptySet()),
         )) {
             val events = mutableListOf<ScreenEvent>()
             var busyDuringEvent: Boolean? = null
@@ -828,9 +829,9 @@ class AppActorUiPublicSurfaceTest {
 
         // Non-dismissing outcomes keep session open.
         for (outcome in listOf(
-            ScreenPurchaseOutcome.Pending,
-            ScreenPurchaseOutcome.Cancelled,
-            ScreenPurchaseOutcome.Failed("declined"),
+            ScreenPurchaseOutcome.Pending("annual", "pro_annual"),
+            ScreenPurchaseOutcome.Cancelled("annual", "pro_annual"),
+            ScreenPurchaseOutcome.Failed("annual", "pro_annual", "declined", "PurchaseFailed"),
         )) {
             val session = createSession(dismissOnPurchase = true, purchaseOutcome = outcome)
             session.dispatchTapAction(
@@ -839,14 +840,18 @@ class AppActorUiPublicSurfaceTest {
             )
             assertFalse("Expected session to stay open for $outcome", session.isDismissed)
         }
-        val emptyRestore = createSession(dismissOnPurchase = true, restoreOutcome = ScreenRestoreOutcome.Success(emptySet()))
-        emptyRestore.dispatchTapAction(buildJsonObject { put("type", "restore") }, sourceNodeId = "restore")
-        assertFalse(emptyRestore.isDismissed)
+        for (outcome in listOf(ScreenRestoreOutcome.Success(emptySet()), ScreenRestoreOutcome.Failed("offline", "Network"))) {
+            val events = mutableListOf<ScreenEvent>()
+            val session = createSession(dismissOnPurchase = true, restoreOutcome = outcome) { events.add(it) }
+            session.dispatchTapAction(buildJsonObject { put("type", "restore") }, sourceNodeId = "restore")
+            assertFalse(session.isDismissed)
+            assertEquals(listOf(ScreenEvent.Restore(outcome)), events)
+        }
 
         // dismissOnPurchase = false keeps session open on Success and non-empty Restore.
         val keepOpen = createSession(
             dismissOnPurchase = false,
-            purchaseOutcome = ScreenPurchaseOutcome.Success(setOf("pro"), "pro_annual"),
+            purchaseOutcome = ScreenPurchaseOutcome.Success("annual", "pro_annual", "GPA.1", setOf("pro")),
             restoreOutcome = ScreenRestoreOutcome.Success(setOf("pro")),
         )
         keepOpen.dispatchTapAction(
