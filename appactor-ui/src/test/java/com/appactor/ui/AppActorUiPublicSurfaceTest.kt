@@ -330,7 +330,7 @@ class AppActorUiPublicSurfaceTest {
             },
             sourceNodeId = "b_login",
         )
-        assertEquals(ScreenActionDeliveryStatus.COMPLETED, loginRes.status)
+        assertEquals(ScreenActionDeliveryStatus.UNAVAILABLE, loginRes.status)
 
         val skipRes = session.dispatchTapAction(
             buildJsonObject {
@@ -339,7 +339,7 @@ class AppActorUiPublicSurfaceTest {
             },
             sourceNodeId = "b_skip",
         )
-        assertEquals(ScreenActionDeliveryStatus.COMPLETED, skipRes.status)
+        assertEquals(ScreenActionDeliveryStatus.UNAVAILABLE, skipRes.status)
 
         val blankRes = session.dispatchTapAction(
             buildJsonObject {
@@ -360,7 +360,7 @@ class AppActorUiPublicSurfaceTest {
         )
         assertEquals(ScreenActionDeliveryStatus.COMPLETED, regRes.status)
 
-        // Post-action navigation still runs after unregistered direct CustomAction.
+        // Passive events never authorize post-action navigation.
         val navRes = session.dispatchTapAction(
             buildJsonObject {
                 put("type", "customAction")
@@ -369,8 +369,9 @@ class AppActorUiPublicSurfaceTest {
             },
             sourceNodeId = "b_nav",
         )
-        assertEquals(ScreenActionDeliveryStatus.COMPLETED, navRes.status)
-        assertEquals(listOf("s1", "s2"), session.navigationState.stack)
+        assertEquals(ScreenActionDeliveryStatus.UNAVAILABLE, navRes.status)
+        assertEquals(ScreenActionDeliveryStatus.UNAVAILABLE, session.lastCustomActionStatus)
+        assertEquals(listOf("s1"), session.navigationState.stack)
 
         assertEquals(
             listOf(
@@ -702,12 +703,12 @@ class AppActorUiPublicSurfaceTest {
         ScreenPresentationSessionRegistry.put(previewSession)
         assertTrue(AppActorUI.isPresenting)
 
-        // hasEventListener recognizes global onEvent even when per-session onEvent is null.
+        // A global listener receives the event without completing the action.
         val customRes = previewSession.dispatchTapAction(
             buildJsonObject { put("type", "customAction"); put("name", "open_help") },
             sourceNodeId = "b_help",
         )
-        assertEquals(ScreenActionDeliveryStatus.COMPLETED, customRes.status)
+        assertEquals(ScreenActionDeliveryStatus.UNAVAILABLE, customRes.status)
         placementSession.emitEvent(ScreenEvent.Presented)
 
         assertEquals(

@@ -185,6 +185,7 @@ class AppActorUiActionsAndCheckoutTest {
                 buildJsonObject {
                     put("type", "customAction")
                     put("name", "slow_noncancellable")
+                    put("screen", "s2")
                 },
                 sourceNodeId = "btn_slow",
             )
@@ -194,11 +195,13 @@ class AppActorUiActionsAndCheckoutTest {
         val slowResult = slowDeferred.await()
         assertEquals(ScreenActionDeliveryStatus.TIMED_OUT, slowResult.status)
         assertEquals(ScreenActionDeliveryStatus.TIMED_OUT, session.lastCustomActionStatus)
+        assertEquals(listOf("s1"), session.navigationState.stack)
 
         advanceTimeBy(2_000L)
         runCurrent()
         assertTrue(lateFinished.isCompleted)
         assertEquals(ScreenActionDeliveryStatus.TIMED_OUT, session.lastCustomActionStatus)
+        assertEquals(listOf("s1"), session.navigationState.stack)
         assertEquals(1, session.suppressedLateActionCount.get())
 
         // 3. Navigating away invalidates in-flight custom action results (no second transition).
@@ -207,6 +210,7 @@ class AppActorUiActionsAndCheckoutTest {
                 buildJsonObject {
                     put("type", "customAction")
                     put("name", "nav_away")
+                    put("screen", "s1")
                 },
                 sourceNodeId = "btn_nav_action",
             )
@@ -245,7 +249,201 @@ class AppActorUiActionsAndCheckoutTest {
     }
 
     @Test
-    fun `action alias navigates after completion and dismissal suppresses customAction navigation`() = runTest {
+    fun `only registered completed actions navigate to a screen or request a flow`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val outcomes = listOf(
+            ScreenCustomActionResult.Completed() to ScreenActionDeliveryStatus.COMPLETED,
+            ScreenCustomActionResult.Cancelled to ScreenActionDeliveryStatus.CANCELLED,
+            ScreenCustomActionResult.Denied to ScreenActionDeliveryStatus.DENIED,
+            ScreenCustomActionResult.Restricted to ScreenActionDeliveryStatus.RESTRICTED,
+            ScreenCustomActionResult.Failed("error") to ScreenActionDeliveryStatus.FAILED,
+            ScreenCustomActionResult.Unavailable to ScreenActionDeliveryStatus.UNAVAILABLE,
+            ScreenCustomActionResult.Ignored to ScreenActionDeliveryStatus.IGNORED,
+            null to ScreenActionDeliveryStatus.UNAVAILABLE,
+        )
+        for ((outcome, expected) in outcomes) {
+            for (target in listOf("screen", "flow")) {
+                val registry = ScreenActionRegistry()
+                if (outcome != null) registry.registerCustomAction("save") { outcome }
+                val events = mutableListOf<ScreenEvent>()
+                val session = ScreenPresentationSession.local(
+                    flow = twoScreenFlow(),
+                    actionRegistry = registry,
+                    mainDispatcher = dispatcher,
+                    onEvent = { events.add(it) },
+                )
+                val action = buildJsonObject {
+                    put("type", "customAction")
+                    put("name", "save")
+                    put(target, "s2")
+                }
+                val result = session.dispatchTapAction(action, sourceNodeId = "save")
+                val completed = outcome is ScreenCustomActionResult.Completed
+                val label = "$target / $outcome"
+                assertEquals(label, expected, result.status)
+                assertEquals(label, expected, session.lastCustomActionStatus)
+                assertEquals(label, if (completed && target == "screen") listOf("s1", "s2") else listOf("s1"), session.navigationState.stack)
+                assertEquals(label, completed && target == "flow", ScreenEvent.FlowRequested("s2") in events)
+                assertEquals(label, completed, events.any { it is ScreenEvent.CustomActionCompleted })
+            }
+        }
+    }
+
+    @Test
+    fun `customAction validates required fields and choices before invoking a handler with a target`() = runTest {
+        val flow = ResolvedFlowDecoder.decode(
+            """
+            {
+              "type": "Flow", "schemaVersion": "1.0", "compilerDigest": "gates", "minSdkVersion": "0.0.1",
+              "id": "form", "language": "en", "direction": "ltr", "entry": "s1",
+              "screens": [
+                { "type": "Screen", "id": "s1",
+                  "gates": [{ "kind": "choice", "name": "goal", "values": ["learn"], "minAnswers": 1 }],
+                  "body": { "type": "ScreenBody", "child": { "type": "Column", "children": [
+                    { "type": "TextField", "name": "email", "required": true },
+                    { "type": "ChoiceGroup", "name": "goal", "select": "one", "required": true,
+                      "children": [{ "type": "Choice", "value": "learn" }] }
+                  ] } }
+                },
+                { "type": "Screen", "id": "s2" }
+              ]
+            }
+            """.trimIndent(),
+        )
+        var calls = 0
+        val registry = ScreenActionRegistry()
+        registry.registerCustomAction("save") {
+            calls++
+            ScreenCustomActionResult.Completed()
+        }
+        val events = mutableListOf<ScreenEvent>()
+        val session = ScreenPresentationSession.local(
+            flow = flow,
+            actionRegistry = registry,
+            mainDispatcher = StandardTestDispatcher(testScheduler),
+            onEvent = { events.add(it) },
+        )
+        suspend fun save(target: String, waits: Boolean) = session.dispatchTapAction(
+            buildJsonObject {
+                put("type", "customAction")
+                put("name", "save")
+                put(target, "s2")
+            },
+            sourceNodeId = "save",
+            waits = waits,
+        ).status
+
+        assertEquals(ScreenActionDeliveryStatus.IGNORED, save("screen", waits = true))
+        assertEquals(setOf("email", "goal"), session.fieldErrors.keys)
+        session.setFieldValue("email", "user@example.com")
+        assertEquals(ScreenActionDeliveryStatus.IGNORED, save("flow", waits = false))
+        assertEquals(setOf("goal"), session.fieldErrors.keys)
+        assertEquals(0, calls)
+        assertTrue(events.isEmpty())
+        assertEquals(listOf("s1"), session.navigationState.stack)
+
+        session.setChoiceSelection("goal", listOf("learn"))
+        assertEquals(ScreenActionDeliveryStatus.COMPLETED, save("screen", waits = true))
+        assertEquals(1, calls)
+        assertEquals(listOf("s1", "s2"), session.navigationState.stack)
+    }
+
+    private fun customActionForm() = ResolvedFlowDecoder.decode(
+        """
+        {
+          "type": "Flow", "schemaVersion": "1.0", "compilerDigest": "custom-gate", "minSdkVersion": "0.0.1",
+          "id": "form", "language": "en", "direction": "ltr", "entry": "s1",
+          "screens": [
+            { "type": "Screen", "id": "s1", "body": { "type": "ScreenBody",
+              "child": { "type": "Column", "children": [
+                { "type": "TextField", "name": "email", "required": true },
+                { "type": "Button", "waits": false, "accessibilityLabel": "Continue",
+                  "onTap": { "type": "customAction", "name": "save", "screen": "s2" } }
+              ] }
+            } },
+            { "type": "Screen", "id": "s2" }
+          ]
+        }
+        """.trimIndent(),
+    )
+
+    @Test
+    fun `customAction without a target runs with an empty required field`() = runTest {
+        val registry = ScreenActionRegistry()
+        registry.registerCustomAction("save") { ScreenCustomActionResult.Completed("saved") }
+        val session = ScreenPresentationSession.local(
+            flow = customActionForm(),
+            actionRegistry = registry,
+            mainDispatcher = StandardTestDispatcher(testScheduler),
+        )
+        val result = session.dispatchTapAction(
+            buildJsonObject {
+                put("type", "customAction")
+                put("name", "save")
+            },
+            sourceNodeId = "save",
+            waits = false,
+        )
+        assertEquals(ScreenActionDeliveryStatus.COMPLETED, result.status)
+        assertEquals("saved", result.value)
+        assertTrue(session.fieldErrors.isEmpty())
+    }
+
+    @Test
+    fun `customAction button with a screen exposes the required input gate even when waits is false`() {
+        val session = ScreenPresentationSession.local(flow = customActionForm())
+        session.setLifecycleState(visible = true, backgrounded = false, covered = false)
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        try {
+            controller.get().setContent { FlowView(session = session) }
+            fun gateDescription(): String? {
+                measureAndLayout(controller)
+                val root = findRootForTest(controller.get().window.decorView)!!
+                return collectSemanticsNodes(root.semanticsOwner.unmergedRootSemanticsNode)
+                    .single { it.config.getOrNull(SemanticsProperties.ContentDescription) == listOf("Continue") }
+                    .config.getOrNull(SemanticsProperties.StateDescription)
+            }
+            assertEquals("Complete required inputs to continue", gateDescription())
+            session.setFieldValue("email", "user@example.com")
+            assertNull(gateDescription())
+        } finally {
+            session.dismiss()
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    fun `legacy action aliases and fallback router cannot complete a custom action`() = runTest {
+        val registry = ScreenActionRegistry()
+        var calls = 0
+        registry.registerCustomAction("save") {
+            calls++
+            ScreenCustomActionResult.Completed()
+        }
+        val session = ScreenPresentationSession.local(
+            flow = twoScreenFlow(),
+            mainDispatcher = StandardTestDispatcher(testScheduler),
+            actionRegistry = registry,
+            actionRouter = { _, _ -> calls++ },
+        )
+        suspend fun tap(type: String, key: String, name: String) = session.dispatchTapAction(
+            buildJsonObject {
+                put("type", type)
+                put(key, name)
+                put("screen", "s2")
+            },
+            sourceNodeId = "save",
+        ).status
+
+        assertEquals(ScreenActionDeliveryStatus.IGNORED, tap("action", "name", "save"))
+        assertEquals(ScreenActionDeliveryStatus.IGNORED, tap("customAction", "action", "save"))
+        assertEquals(ScreenActionDeliveryStatus.UNAVAILABLE, tap("customAction", "name", "missing"))
+        assertEquals(0, calls)
+        assertEquals(listOf("s1"), session.navigationState.stack)
+    }
+
+    @Test
+    fun `customAction waits for completion and dismissal suppresses navigation`() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val registry = ScreenActionRegistry()
         val customGate = CompletableDeferred<Unit>()
@@ -260,17 +458,17 @@ class AppActorUiActionsAndCheckoutTest {
             ScreenCustomActionResult.Completed("ok")
         }
 
-        val aliasSession = ScreenPresentationSession.local(
+        val saveSession = ScreenPresentationSession.local(
             flow = twoScreenFlow(),
             actionRegistry = registry,
             mainDispatcher = dispatcher,
             actionDispatcher = dispatcher,
         )
-        val aliasDeferred = async {
-            aliasSession.dispatchTapAction(
+        val saveDeferred = async {
+            saveSession.dispatchTapAction(
                 buildJsonObject {
-                    put("type", "action")
-                    put("action", "save")
+                    put("type", "customAction")
+                    put("name", "save")
                     put("screen", "s2")
                     put("stack", "replace")
                 },
@@ -278,11 +476,11 @@ class AppActorUiActionsAndCheckoutTest {
             )
         }
         runCurrent()
-        assertEquals(listOf("s1"), aliasSession.navigationState.stack)
+        assertEquals(listOf("s1"), saveSession.navigationState.stack)
         customGate.complete(Unit)
         runCurrent()
-        assertEquals(ScreenActionDeliveryStatus.COMPLETED, aliasDeferred.await().status)
-        assertEquals(listOf("s2"), aliasSession.navigationState.stack)
+        assertEquals(ScreenActionDeliveryStatus.COMPLETED, saveDeferred.await().status)
+        assertEquals(listOf("s2"), saveSession.navigationState.stack)
 
         val dismissSession = ScreenPresentationSession.local(
             flow = twoScreenFlow(),
