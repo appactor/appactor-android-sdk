@@ -15,6 +15,7 @@ import com.appactor.android.spi.AppActorScreensScreenContext
 import com.appactor.android.spi.AppActorScreensSpi
 import com.appactor.android.spi.InternalAppActorScreensApi
 import com.appactor.screens.ConditionContext
+import com.appactor.screens.FlowDismissReason
 import com.appactor.screens.FlowStateStore
 import com.appactor.screens.NavigationAction
 import com.appactor.screens.NavigationErrorReason
@@ -130,6 +131,10 @@ internal class ScreenPresentationSession(
 
     var lastActionMessage: String? by mutableStateOf(null)
         internal set
+
+    // Wrappers may dismiss from a purchase/restore callback or after a later store attempt.
+    @Volatile
+    internal var checkoutDismissReason: FlowDismissReason? = null
 
     internal val suppressedLateActionCount = AtomicInteger(0)
 
@@ -643,33 +648,20 @@ internal class ScreenPresentationSession(
             return
         }
         if (!impressionScheduled.compareAndSet(false, true)) return
+        val firstStepId = NavigationStateMachine.activeScreenOf(navigationState)
+        val visibleAt = handle.nowEpochSecondsProvider()
         impressionScope.launch {
             if (terminalFlag.get()) return@launch
-            var committed = false
-            try {
-                committed = handle.commitFirstVisibleFrame()
-                if (committed && terminalFlag.get()) {
-                    handle.dismiss()
-                    return@launch
-                }
-                withContext(mainDispatcher) {
-                    if (terminalFlag.get()) {
-                        if (committed) {
-                            handle.dismiss()
-                        }
-                        return@withContext
-                    }
-                    if (committed) {
-                        hasCommittedImpression = true
-                        emitPresentedOnce()
-                    } else {
-                        // PreparedPresentation aborted (e.g. revision blocked or identity changed); close cleanly.
-                        dismiss()
-                    }
-                }
-            } finally {
-                if (committed && terminalFlag.get()) {
-                    handle.dismiss()
+            val committed = handle.commitFirstVisibleFrame(firstStepId, visibleAt)
+            // Only the terminal caller closes the handle, preserving its reason if commit races dismissal.
+            withContext(mainDispatcher) {
+                if (terminalFlag.get()) return@withContext
+                if (committed) {
+                    hasCommittedImpression = true
+                    emitPresentedOnce()
+                } else {
+                    // PreparedPresentation aborted (e.g. revision blocked or identity changed).
+                    dismiss()
                 }
             }
         }
@@ -712,6 +704,16 @@ internal class ScreenPresentationSession(
             }
             navigationState = result.state
             if (!result.dismissedFlow && nextScreenId != null && nextScreenId != previousScreenId) {
+                if (impressionScheduled.get() && action.type != null) {
+                    val telemetryAction = if (
+                        action.type == "back" && previousSheetScreenId != null && nextSheetScreenId == null
+                    ) {
+                        "dismissSheet"
+                    } else {
+                        action.type
+                    }
+                    prepared?.onStepChanged(telemetryAction, nextScreenId)
+                }
                 when {
                     previousSheetScreenId == null &&
                         nextSheetScreenId != null &&
@@ -751,7 +753,7 @@ internal class ScreenPresentationSession(
                 reconcileActiveScreenState()
             }
             if (result.dismissedFlow) {
-                dismiss()
+                dismiss(FlowDismissReason.USER_DISMISSED)
             }
         }
         return result
@@ -936,7 +938,7 @@ internal class ScreenPresentationSession(
         cancelTimersAndClearState()
         prepared?.let { handle ->
             if (!handle.cancelIfUnexposed()) {
-                handle.dismiss()
+                handle.dismiss(checkoutDismissReason ?: FlowDismissReason.HOST_DISMISSED)
             }
         }
         onRegistryRemove(presentationId)
@@ -953,12 +955,12 @@ internal class ScreenPresentationSession(
      * Terminally closes this presentation, cancelling pending timers, clearing in-memory state,
      * removing it from the session registry, and releasing the presentation lock. Idempotent.
      */
-    public fun dismiss() {
+    public fun dismiss(reason: FlowDismissReason = FlowDismissReason.HOST_DISMISSED) {
         if (!terminalFlag.compareAndSet(false, true)) return
         val cb = onDismissCallback
         onDismissCallback = null
         cancelTimersAndClearState()
-        prepared?.dismiss()
+        prepared?.dismiss(checkoutDismissReason ?: reason)
         onRegistryRemove(presentationId)
         isDismissed = true
         val dismissedHook = onSessionDismissed

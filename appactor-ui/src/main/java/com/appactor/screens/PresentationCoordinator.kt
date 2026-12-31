@@ -476,7 +476,11 @@ internal class PresentationCoordinator(
         val stateLock = ReentrantLock()
         var state = PresentationState.READY
 
-        val commitAction: () -> Boolean = {
+        val funnel = telemetryQueue?.takeIf {
+            it.environment == ScreenEnvironment.PRODUCTION && environment == it.environment.wireValue
+        }?.let(::PresentationFunnel)
+
+        val commitAction: (String?, Double) -> Boolean = { firstStepId, visibleAt ->
             var exposureToEmit: ScreenShownExposure? = null
             val committed = stateLock.withLock {
                 fun abortUnlocked(): Boolean {
@@ -527,28 +531,35 @@ internal class PresentationCoordinator(
                     revisionId = revisionId,
                     buildId = buildId,
                     environment = environment,
-                    occurredAt = formatOccurredAt(now),
+                    occurredAt = formatOccurredAt(visibleAt),
                     appUserId = appUserId,
-                )
+                ).also { funnel?.commit(it, firstStepId) }
                 true
             }
-            exposureToEmit?.let { exposure ->
-                telemetryQueue?.enqueue(exposure)
-                onScreenShown?.invoke(exposure)
-            }
+            exposureToEmit?.let { onScreenShown?.invoke(it) }
             committed
         }
 
-        val dismissAction: () -> Unit = {
+        val navigationAction: (String, String) -> Unit = { type, stepId ->
+            stateLock.withLock {
+                if (state != PresentationState.ENDED && activePresentationId.get() == presentationId) {
+                    funnel?.navigate(type, stepId, formatOccurredAt(nowEpochSecondsProvider()))
+                }
+            }
+        }
+
+        val dismissAction: (FlowDismissReason) -> Unit = { reason ->
             val shouldFlushTelemetry = stateLock.withLock {
                 if (state == PresentationState.ENDED) return@withLock false
                 val wasReady = state == PresentationState.READY
                 state = PresentationState.ENDED
                 if (wasReady) {
                     reservationId?.let(frequencyStore::release)
+                } else if (activePresentationId.get() == presentationId) {
+                    funnel?.dismiss(reason, formatOccurredAt(nowEpochSecondsProvider()))
                 }
                 activePresentationId.compareAndSet(presentationId, null)
-                true
+                !wasReady && funnel != null
             }
             if (shouldFlushTelemetry) {
                 telemetryQueue?.onScreenDismissed()
@@ -590,6 +601,8 @@ internal class PresentationCoordinator(
             pack = pack,
             isOfflineFallback = isOfflineFallback,
             commitAction = commitAction,
+            nowEpochSecondsProvider = nowEpochSecondsProvider,
+            navigationAction = navigationAction,
             dismissAction = dismissAction,
             cancelAction = cancelAction,
             cancelIfUnexposedAction = cancelIfUnexposedAction,

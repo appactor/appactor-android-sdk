@@ -22,13 +22,13 @@ import kotlin.concurrent.withLock
 import kotlin.random.Random
 
 /**
- * Flat `screen_shown` telemetry event. Null optional properties are omitted on serialization.
+ * Flat presentation telemetry event. Null optional properties are omitted on serialization.
  * Never carries nested attribution objects or user input values.
  */
 @Serializable
 internal data class ScreenTelemetryEvent(
     internal val eventId: String,
-    internal val eventType: String = ScreenTelemetryQueue.EVENT_TYPE_SCREEN_SHOWN,
+    internal val eventType: String = "screen_shown",
     internal val environment: String,
     internal val occurredAt: String,
     internal val screenId: String? = null,
@@ -40,7 +40,25 @@ internal data class ScreenTelemetryEvent(
     internal val splitVersion: Int? = null,
     internal val presentationId: String? = null,
     internal val appUserId: String? = null,
-)
+    // Legacy v1 queues contain only screen_shown, whose UTC timestamp defines the day.
+    internal val presentationDay: String = occurredAt.take(10),
+    internal val stepId: String? = null,
+    internal val visitId: String? = null,
+    internal val dismissReason: String? = null,
+) {
+    internal fun isValidFor(environment: ScreenEnvironment): Boolean {
+        if (environment != ScreenEnvironment.PRODUCTION || this.environment != environment.wireValue ||
+            presentationId.isNullOrBlank()
+        ) return false
+        return when (eventType) {
+            "screen_shown" -> stepId == null && visitId == null && dismissReason == null
+            "step_viewed", "step_completed" ->
+                !stepId.isNullOrBlank() && !visitId.isNullOrBlank() && dismissReason == null
+            "flow_dismissed" -> visitId == null && FlowDismissReason.entries.any { it.wireValue == dismissReason }
+            else -> false
+        }
+    }
+}
 
 /**
  * Outcome of a [ScreenTelemetryQueue.flush] call.
@@ -108,7 +126,6 @@ internal class ScreenTelemetryQueue internal constructor(
 
     internal companion object {
         internal const val TELEMETRY_BATCH_PATH: String = "/v1/telemetry/batch"
-        internal const val EVENT_TYPE_SCREEN_SHOWN: String = "screen_shown"
         internal const val MAX_BATCH_EVENTS: Int = 25
         internal const val MAX_BATCH_BYTES: Int = 32 * 1024
         internal const val MAX_DISK_BYTES: Int = 512 * 1024
@@ -173,6 +190,7 @@ internal class ScreenTelemetryQueue internal constructor(
     internal val stateLock = ReentrantLock()
     private val flushMutex = Mutex()
     internal var loaded = false
+    private var persistPending = false
     internal var resetGeneration = 0L
     internal val events = mutableListOf<ScreenTelemetryEvent>()
     internal val eventByteSizes = mutableListOf<Int>()
@@ -207,6 +225,7 @@ internal class ScreenTelemetryQueue internal constructor(
         toCancel.forEach { it.cancel() }
         stateLock.withLock {
             resetGeneration += 1L
+            persistPending = false
             events.clear()
             eventByteSizes.clear()
             inFlightBatch = null
@@ -217,40 +236,45 @@ internal class ScreenTelemetryQueue internal constructor(
         }
     }
 
-    /**
-     * Enqueues a single committed `screen_shown` exposure.
-     * Returns `false` and writes nothing when [environment] is [ScreenEnvironment.PREVIEW] or
-     * when [exposure.environment] does not match this queue's environment.
-     */
-    internal fun enqueue(exposure: ScreenShownExposure): Boolean {
-        if (environment == ScreenEnvironment.PREVIEW) return false
-        if (exposure.environment != environment.wireValue) return false
+    internal fun enqueue(exposure: ScreenShownExposure): Boolean = enqueue(screenShown(exposure))
 
-        val event = ScreenTelemetryEvent(
+    internal fun screenShown(exposure: ScreenShownExposure): ScreenTelemetryEvent =
+        ScreenTelemetryEvent(
             eventId = UUID.randomUUID().toString(),
-            eventType = EVENT_TYPE_SCREEN_SHOWN,
-            environment = environment.wireValue,
+            environment = exposure.environment,
             occurredAt = normalizeOccurredAt(exposure.occurredAt),
-            screenId = exposure.screenId.takeIf { it.isNotBlank() },
-            revisionId = exposure.revisionId.takeIf { it.isNotBlank() },
-            buildId = exposure.buildId.takeIf { it.isNotBlank() },
-            placementId = exposure.placementId.takeIf { it.isNotBlank() },
+            screenId = exposure.screenId,
+            revisionId = exposure.revisionId,
+            buildId = exposure.buildId,
+            placementId = exposure.placementId,
             campaignId = exposure.campaignId?.takeIf { it.isNotBlank() },
             variantId = exposure.variantId?.takeIf { it.isNotBlank() },
             splitVersion = exposure.splitVersion,
-            presentationId = exposure.presentationId.takeIf { it.isNotBlank() },
+            presentationId = exposure.presentationId,
             // Preserve untrimmed appUserId verbatim so server-side validation matches client state.
             appUserId = exposure.appUserId?.takeIf { it.isNotBlank() },
         )
 
+    internal fun enqueue(vararg batch: ScreenTelemetryEvent, deferDiskWrite: Boolean = false): Boolean {
+        if (batch.isEmpty() || batch.any { !it.isValidFor(environment) }) return false
+        var scheduleWrite = false
         val shouldFlushImmediately = stateLock.withLock {
-            ensureLoadedUnlocked()
-            events += event
-            eventByteSizes += encodedEventBytes(event)
-            persistUnlocked()
+            if (!deferDiskWrite) ensureLoadedUnlocked()
+            for (event in batch) {
+                events += event
+                eventByteSizes += encodedEventBytes(event)
+            }
+            // Keep navigation and dismissal ordered in memory without writing files on the UI thread.
+            if (deferDiskWrite) {
+                scheduleWrite = !persistPending
+                persistPending = true
+            } else {
+                persistUnlocked()
+            }
             events.size >= MAX_BATCH_EVENTS || headBatchExceedsThresholdUnlocked()
         }
 
+        if (scheduleWrite) launchTrackedJob(JobSlot.PERSIST) { persistPendingEvents() }
         if (shouldFlushImmediately) {
             triggerFlush()
         } else {
@@ -319,6 +343,15 @@ internal class ScreenTelemetryQueue internal constructor(
             trackedJobs.clear()
         }
         toCancel.forEach { it.cancel() }
+        persistPendingEvents()
+    }
+
+    private fun persistPendingEvents() = stateLock.withLock {
+        if (persistPending) {
+            persistPending = false
+            ensureLoadedUnlocked()
+            persistUnlocked()
+        }
     }
 
     internal fun queuedCount(): Int = stateLock.withLock {
@@ -480,5 +513,5 @@ internal class ScreenTelemetryQueue internal constructor(
         val wasReset: Boolean = false,
     )
 
-    internal enum class JobSlot { DEBOUNCE, RETRY, FLUSH, NETWORK_RECOVERY }
+    internal enum class JobSlot { PERSIST, DEBOUNCE, RETRY, FLUSH, NETWORK_RECOVERY }
 }

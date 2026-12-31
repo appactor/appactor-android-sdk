@@ -7,6 +7,7 @@ import android.content.Context
 import com.appactor.android.models.AppActorError
 import com.appactor.android.spi.AppActorScreensScreenContext
 import com.appactor.android.spi.InternalAppActorScreensApi
+import com.appactor.screens.FlowDismissReason
 import com.appactor.screens.NavigationStateMachine
 import com.appactor.screens.jsonString
 import com.appactor.ui.ScreenPresentationSession.PendingCheckoutRequest
@@ -81,6 +82,7 @@ internal suspend fun ScreenPresentationSession.handlePurchaseTap(
         ?.takeIf { it.isNotBlank() }
         ?.let { selectedOfferingKey?.takeIf { off -> off.isNotBlank() } to it }
     val startGeneration = screenGeneration.get()
+    val currentScreenId = NavigationStateMachine.activeScreenOf(navigationState)
 
     fun resolveTargetPackage(forceClearWhenNoEligible: Boolean): Pair<Pair<String?, String>?, Boolean> =
         when {
@@ -177,6 +179,7 @@ internal suspend fun ScreenPresentationSession.handlePurchaseTap(
         if (!terminalFlag.get()) emitEvent(ScreenEvent.Purchase(failure))
         return ScreenActionDeliveryResult(callId, ScreenActionDeliveryStatus.FAILED, message = failure.message)
     }
+    val screenContext = prepared?.screenContext(pkgKey, stepId = currentScreenId)
     val expectedSelection: Pair<String?, String> = normalizedOffering to pkgKey
     selectPackage(pkgKey, normalizedOffering)
     if (selectionChangedByReconcile) {
@@ -239,9 +242,6 @@ internal suspend fun ScreenPresentationSession.handlePurchaseTap(
         if (!terminalFlag.get()) emitEvent(ScreenEvent.Purchase(failure))
         return ScreenActionDeliveryResult(callId, ScreenActionDeliveryStatus.FAILED, message = failure.message)
     }
-
-    // Preserve purchase attribution across retries for live sessions; omit it for previews.
-    val screenContext = buildPurchaseScreenContext(pkgKey)
 
     // Fresh-price gate: never compare only package.id/lookupKey — require full price, currency, phases & trial match.
     // Missing displayed terms or pre-purchase selection drift also require explicit user confirmation before Billing.
@@ -349,6 +349,7 @@ internal suspend fun ScreenPresentationSession.executePurchaseNow(
         )
         if (!terminalFlag.get()) {
             // Keep exact outcome distinct — NEVER collapse through ActionResultNormalizer.
+            if (shouldAutoDismiss(outcome)) checkoutDismissReason = FlowDismissReason.PURCHASED
             lastPurchaseOutcome = outcome
             lastActionMessage = when (outcome) {
                 is ScreenPurchaseOutcome.Success -> "Purchase succeeded ($pkgKey)"
@@ -384,9 +385,6 @@ internal suspend fun ScreenPresentationSession.executePurchaseNow(
     }
 }
 
-private fun ScreenPresentationSession.buildPurchaseScreenContext(packageKey: String): AppActorScreensScreenContext? =
-    prepared?.screenContext(packageKey = packageKey)
-
 internal suspend fun ScreenPresentationSession.handleRestoreTap(callId: String): ScreenActionDeliveryResult {
     val gateway = checkoutGateway
     if (gateway == null) {
@@ -413,6 +411,9 @@ internal suspend fun ScreenPresentationSession.handleRestoreTap(callId: String):
     return try {
         val outcome = gateway.restore()
         if (!terminalFlag.get()) {
+            if (shouldAutoDismiss(outcome) && checkoutDismissReason == null) {
+                checkoutDismissReason = FlowDismissReason.RESTORED
+            }
             lastRestoreOutcome = outcome
             lastActionMessage = when (outcome) {
                 is ScreenRestoreOutcome.Success -> "Restored (${outcome.activeEntitlementKeys.size} active entitlements)"

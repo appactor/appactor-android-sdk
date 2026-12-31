@@ -68,6 +68,7 @@ public data class AppActorScreensScreenContext(
     public val buildId: String? = null,
     public val environment: String? = null,
     public val packageKey: String? = null,
+    public val stepId: String? = null,
 ) {
     internal fun toInternal(): AppActorScreenContext = AppActorScreenContext(
         placementId = placementId,
@@ -80,6 +81,7 @@ public data class AppActorScreensScreenContext(
         buildId = buildId,
         environment = environment,
         packageKey = packageKey,
+        stepId = stepId,
     )
 }
 
