@@ -1800,6 +1800,25 @@ class AppActorUiActionsAndCheckoutTest {
     }
 
     @Test
+    fun `back from a sheet restores the original base visit without a second view`() = runBlocking {
+        val queue = pausedQueue()
+        val session = funnelSession(queue)
+        session.showFrame()
+        session.applyNavigationAction(NavigationAction("openSheet", "sheet"))
+        session.applyNavigationAction(NavigationAction("back"))
+        session.applyNavigationAction(NavigationAction("navigate", "s2"))
+        session.dismiss()
+        queue.close()
+
+        val events = queue.events
+        val views = events.filter { it.eventType == "step_viewed" }
+        assertEquals(listOf("s1", "sheet", "s2"), views.map { it.stepId })
+        val originalVisitId = requireNotNull(views.first().visitId)
+        val baseCompletions = events.filter { it.eventType == "step_completed" && it.stepId == "s1" }
+        assertEquals(listOf(originalVisitId, originalVisitId), baseCompletions.map { it.visitId })
+    }
+
+    @Test
     fun `cancel before first frame emits no funnel events`() = runBlocking {
         val queue = pausedQueue()
         val session = funnelSession(queue)

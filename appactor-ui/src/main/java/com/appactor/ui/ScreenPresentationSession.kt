@@ -705,7 +705,14 @@ internal class ScreenPresentationSession(
             navigationState = result.state
             if (!result.dismissedFlow && nextScreenId != null && nextScreenId != previousScreenId) {
                 if (impressionScheduled.get() && action.type != null) {
-                    prepared?.onStepChanged(action.type, nextScreenId)
+                    val telemetryAction = if (
+                        action.type == "back" && previousSheetScreenId != null && nextSheetScreenId == null
+                    ) {
+                        "dismissSheet"
+                    } else {
+                        action.type
+                    }
+                    prepared?.onStepChanged(telemetryAction, nextScreenId)
                 }
                 when {
                     previousSheetScreenId == null &&
