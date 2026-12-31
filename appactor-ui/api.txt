@@ -197,44 +197,74 @@ package com.appactor.ui {
   }
 
   public sealed interface ScreenPurchaseOutcome {
+    method public default java.util.Set<java.lang.String>? getActiveEntitlementKeys();
+    method public default String? getCode();
+    method public default String? getMessage();
+    method public String? getPackageKey();
+    method public String? getProductId();
+    method public default String? getTransactionId();
+    property public default java.util.Set<java.lang.String>? activeEntitlementKeys;
+    property public default String? code;
+    property public default String? message;
+    property public abstract String? packageKey;
+    property public abstract String? productId;
+    property public default String? transactionId;
   }
 
   public static final class ScreenPurchaseOutcome.Cancelled implements com.appactor.ui.ScreenPurchaseOutcome {
-    field public static final com.appactor.ui.ScreenPurchaseOutcome.Cancelled INSTANCE;
+    ctor public ScreenPurchaseOutcome.Cancelled(String packageKey, String? productId);
+    method public String getPackageKey();
+    method public String? getProductId();
+    property public String packageKey;
+    property public String? productId;
   }
 
   public static final class ScreenPurchaseOutcome.Failed implements com.appactor.ui.ScreenPurchaseOutcome {
-    ctor public ScreenPurchaseOutcome.Failed(String message, optional String? code);
-    method public String? getCode();
-    method public String getMessage();
-    property public final String? code;
-    property public final String message;
+    ctor public ScreenPurchaseOutcome.Failed(String? packageKey, String? productId, String message, optional String? code);
+    method public String? getPackageKey();
+    method public String? getProductId();
+    property public String? code;
+    property public String message;
+    property public String? packageKey;
+    property public String? productId;
   }
 
   public static final class ScreenPurchaseOutcome.Pending implements com.appactor.ui.ScreenPurchaseOutcome {
-    field public static final com.appactor.ui.ScreenPurchaseOutcome.Pending INSTANCE;
+    ctor public ScreenPurchaseOutcome.Pending(String packageKey, String? productId);
+    method public String getPackageKey();
+    method public String? getProductId();
+    property public String packageKey;
+    property public String? productId;
   }
 
   public static final class ScreenPurchaseOutcome.Queued implements com.appactor.ui.ScreenPurchaseOutcome {
-    ctor public ScreenPurchaseOutcome.Queued(optional String? productId);
+    ctor public ScreenPurchaseOutcome.Queued(String packageKey, String? productId, optional String? transactionId, optional java.util.Set<java.lang.String>? activeEntitlementKeys);
+    method public String getPackageKey();
     method public String? getProductId();
-    property public final String? productId;
+    property public java.util.Set<java.lang.String>? activeEntitlementKeys;
+    property public String packageKey;
+    property public String? productId;
+    property public String? transactionId;
   }
 
   public static final class ScreenPurchaseOutcome.Success implements com.appactor.ui.ScreenPurchaseOutcome {
-    ctor public ScreenPurchaseOutcome.Success(optional java.util.Set<java.lang.String> activeEntitlementKeys, optional String? productId);
-    method public java.util.Set<java.lang.String> getActiveEntitlementKeys();
+    ctor public ScreenPurchaseOutcome.Success(String packageKey, String? productId, optional String? transactionId, optional java.util.Set<java.lang.String> activeEntitlementKeys);
+    method public String getPackageKey();
     method public String? getProductId();
-    property public final java.util.Set<java.lang.String> activeEntitlementKeys;
-    property public final String? productId;
+    property public java.util.Set<java.lang.String> activeEntitlementKeys;
+    property public String packageKey;
+    property public String? productId;
+    property public String? transactionId;
   }
 
   public sealed interface ScreenRestoreOutcome {
   }
 
   public static final class ScreenRestoreOutcome.Failed implements com.appactor.ui.ScreenRestoreOutcome {
-    ctor public ScreenRestoreOutcome.Failed(String message);
+    ctor public ScreenRestoreOutcome.Failed(String message, optional String? code);
+    method public String? getCode();
     method public String getMessage();
+    property public final String? code;
     property public final String message;
   }
 

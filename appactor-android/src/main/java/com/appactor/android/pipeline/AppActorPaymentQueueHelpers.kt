@@ -467,7 +467,7 @@ internal fun AppActorStorePurchase.toPurchaseInfo(
     return AppActorPurchaseInfo(
         store = AppActorStore.PlayStore,
         productId = productId,
-        transactionId = orderId ?: purchaseToken,
+        transactionId = orderId?.takeIf { it.isNotBlank() },
         originalTransactionId = purchaseToken,
         purchaseDate = purchaseInstant(),
         isSandbox = configuration.environment == AppActorEnvironment.Sandbox,

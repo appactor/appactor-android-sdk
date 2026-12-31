@@ -605,7 +605,7 @@ class AppActorUiActionsAndCheckoutTest {
                 screenContext: AppActorScreensScreenContext?,
             ): ScreenPurchaseOutcome {
                 purchaseCalls.add(expectedPricingPhases)
-                return ScreenPurchaseOutcome.Success(setOf("pro"), "pro_annual")
+                return ScreenPurchaseOutcome.Success("annual", "pro_annual", "GPA.1", setOf("pro"))
             }
 
             override suspend fun restore(): ScreenRestoreOutcome = ScreenRestoreOutcome.Success(setOf("pro"))
@@ -630,7 +630,9 @@ class AppActorUiActionsAndCheckoutTest {
         assertEquals(1, purchaseCalls.size)
 
         // Price change on SAME lookupKey blocks launch until confirmed.
-        nextRefreshed = resolvedPkg("annual", listOf(trialPhase, higherPhase))
+        nextRefreshed = resolvedPkg("annual", listOf(trialPhase, higherPhase)).copy(
+            appActorPackage = AppActorPackage(id = "pkg", store = AppActorStore.PlayStore, productId = "pro_annual"),
+        )
         session.dispatchTapAction(
             buildJsonObject { put("type", "purchase"); put("package", "annual") },
             sourceNodeId = "buy",
@@ -641,7 +643,7 @@ class AppActorUiActionsAndCheckoutTest {
         // Declining cancels checkout without launching Billing.
         session.dismissPendingPurchase()
         assertNull(session.pendingPriceConfirmation)
-        assertEquals(ScreenPurchaseOutcome.Cancelled, session.lastPurchaseOutcome)
+        assertEquals(ScreenPurchaseOutcome.Cancelled("annual", "pro_annual"), session.lastPurchaseOutcome)
         assertEquals(1, purchaseCalls.size)
 
         // Currency change on SAME lookupKey also blocks.
@@ -709,40 +711,79 @@ class AppActorUiActionsAndCheckoutTest {
     }
 
     @Test
-    fun `purchase outcomes stay strictly distinct and never collapse queued or pending`() = runTest {
-        val dispatcher = StandardTestDispatcher(testScheduler)
-        val sampleInfo = AppActorCustomerInfo(
+    fun `checkout maps only the Play order ID and preserves queued customer info`() {
+        fun map(result: AppActorPurchaseResult) =
+            LiveAppActorCheckoutGateway.mapPurchaseResult(result, packageKey = "annual", fallbackProductId = "fallback")
+
+        val info = AppActorCustomerInfo(
             entitlements = mapOf("pro" to AppActorEntitlementInfo(identifier = "pro", isActive = true)),
         )
-        val samplePurchase = AppActorPurchaseInfo(
+        val purchase = AppActorPurchaseInfo(
             store = AppActorStore.PlayStore,
             productId = "pro_annual",
             transactionId = "GPA.1",
+            originalTransactionId = "purchase-token",
         )
+        val noOrder = purchase.copy(transactionId = null)
+        assertEquals(
+            ScreenPurchaseOutcome.Success("annual", "pro_annual", "GPA.1", setOf("pro")),
+            map(AppActorPurchaseResult.Success(info, purchase)),
+        )
+        assertEquals(
+            ScreenPurchaseOutcome.Success("annual", "pro_annual", null, emptySet()),
+            map(AppActorPurchaseResult.Success(AppActorCustomerInfo.empty, noOrder)),
+        )
+        assertEquals(
+            ScreenPurchaseOutcome.Queued("annual", "pro_annual", "GPA.1", setOf("pro")),
+            map(AppActorPurchaseResult.Queued(info, purchase)),
+        )
+        assertEquals(
+            ScreenPurchaseOutcome.Queued("annual", "pro_annual", null, emptySet()),
+            map(AppActorPurchaseResult.Queued(AppActorCustomerInfo.empty, noOrder)),
+        )
+        assertEquals(ScreenPurchaseOutcome.Queued("annual", "fallback"), map(AppActorPurchaseResult.Queued()))
+        assertEquals(ScreenPurchaseOutcome.Pending("annual", "fallback"), map(AppActorPurchaseResult.Pending))
+        assertEquals(ScreenPurchaseOutcome.Cancelled("annual", "fallback"), map(AppActorPurchaseResult.Cancelled))
+    }
 
-        val mappedSuccess = LiveAppActorCheckoutGateway.mapPurchaseResult(
-            AppActorPurchaseResult.Success(sampleInfo, samplePurchase),
-            fallbackProductId = "fallback",
+    @Test
+    fun `checkout prefers the Play SKU when purchase info is missing`() = runTest {
+        val base = resolvedPkg("annual", listOf(AppActorPricingPhase("P1Y", "$49.99", 49_990_000L, "USD")))
+        val product = AppActorPackage(
+            id = "pkg",
+            store = AppActorStore.PlayStore,
+            productId = "logical_annual",
+            storeProductId = "pro_annual",
         )
-        val mappedQueued = LiveAppActorCheckoutGateway.mapPurchaseResult(
-            AppActorPurchaseResult.Queued(sampleInfo, samplePurchase),
-            fallbackProductId = "fallback",
-        )
-        val mappedPending = LiveAppActorCheckoutGateway.mapPurchaseResult(
-            AppActorPurchaseResult.Pending,
-            fallbackProductId = "fallback",
-        )
-        val mappedCancelled = LiveAppActorCheckoutGateway.mapPurchaseResult(
-            AppActorPurchaseResult.Cancelled,
-            fallbackProductId = "fallback",
-        )
+        val pkg = base.copy(appActorPackage = product, terms = base.terms.copy(storeProductId = "terms_sku"))
+        fun map(result: AppActorPurchaseResult) =
+            LiveAppActorCheckoutGateway.mapPurchaseResult(result, pkg.lookupKey, pkg.productId)
 
-        assertTrue(mappedSuccess is ScreenPurchaseOutcome.Success)
-        assertTrue(mappedQueued is ScreenPurchaseOutcome.Queued)
-        assertTrue(mappedPending is ScreenPurchaseOutcome.Pending)
-        assertTrue(mappedCancelled is ScreenPurchaseOutcome.Cancelled)
+        assertEquals(ScreenPurchaseOutcome.Queued("annual", "pro_annual"), map(AppActorPurchaseResult.Queued()))
+        assertEquals(ScreenPurchaseOutcome.Pending("annual", "pro_annual"), map(AppActorPurchaseResult.Pending))
+        assertEquals(ScreenPurchaseOutcome.Cancelled("annual", "pro_annual"), map(AppActorPurchaseResult.Cancelled))
 
-        var nextOutcome: ScreenPurchaseOutcome = ScreenPurchaseOutcome.Queued("pro_annual")
+        val noSku = product.copy(storeProductId = " ")
+        assertEquals("logical_annual", pkg.copy(appActorPackage = noSku).productId)
+        assertEquals("terms_sku", pkg.copy(appActorPackage = noSku.copy(productId = " ")).productId)
+        assertEquals("terms_sku", pkg.copy(appActorPackage = null).productId)
+
+        val failed = LiveAppActorCheckoutGateway.purchase(null, pkg, emptyList(), null)
+        assertEquals("annual", failed.packageKey)
+        assertEquals("pro_annual", failed.productId)
+        assertTrue(failed is ScreenPurchaseOutcome.Failed)
+        val error = AppActorError.Network("offline")
+        assertEquals(
+            ScreenPurchaseOutcome.Failed("annual", "pro_annual", "offline", "NETWORK"),
+            pkg.purchaseFailure(error.message, error),
+        )
+        assertEquals(ScreenRestoreOutcome.Failed("offline", "NETWORK"), error.toRestoreFailure())
+    }
+
+    @Test
+    fun `purchase outcomes stay strictly distinct and never collapse queued or pending`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        var nextOutcome: ScreenPurchaseOutcome = ScreenPurchaseOutcome.Queued("annual", "pro_annual")
         val pkg = resolvedPkg(
             "annual",
             listOf(
@@ -780,11 +821,11 @@ class AppActorUiActionsAndCheckoutTest {
         session.recordDisplayedPackageTerms(null, "annual", pkg.terms)
 
         listOf(
-            ScreenPurchaseOutcome.Success(setOf("pro"), "pro_annual"),
-            ScreenPurchaseOutcome.Queued("pro_annual"),
-            ScreenPurchaseOutcome.Pending,
-            ScreenPurchaseOutcome.Cancelled,
-            ScreenPurchaseOutcome.Failed("Network down", "NetworkError"),
+            ScreenPurchaseOutcome.Success("annual", "pro_annual", "GPA.1", setOf("pro")),
+            ScreenPurchaseOutcome.Queued("annual", "pro_annual"),
+            ScreenPurchaseOutcome.Pending("annual", "pro_annual"),
+            ScreenPurchaseOutcome.Cancelled("annual", "pro_annual"),
+            ScreenPurchaseOutcome.Failed("annual", "pro_annual", "Network down", "NETWORK"),
         ).forEach { expected ->
             nextOutcome = expected
             session.dispatchTapAction(
@@ -806,7 +847,7 @@ class AppActorUiActionsAndCheckoutTest {
             recurrenceMode = AppActorRecurrenceMode.InfiniteRecurring,
         )
         val refreshedPkg = resolvedPkg("annual", listOf(recurring))
-        var purchaseOutcome: ScreenPurchaseOutcome = ScreenPurchaseOutcome.Queued("pro_annual")
+        var purchaseOutcome: ScreenPurchaseOutcome = ScreenPurchaseOutcome.Queued("annual", "pro_annual")
         var purchaseCalls = 0
         val gateway = object : ScreenCheckoutGateway {
             override suspend fun fetchOfferings(
@@ -885,14 +926,14 @@ class AppActorUiActionsAndCheckoutTest {
         // Queued and Pending purchase outcomes use explicit non-success delivery statuses.
         session.seedResolvedPackages(null, mapOf("annual" to refreshedPkg))
         session.recordDisplayedPackageTerms(null, "annual", refreshedPkg.terms)
-        purchaseOutcome = ScreenPurchaseOutcome.Queued("pro_annual")
+        purchaseOutcome = ScreenPurchaseOutcome.Queued("annual", "pro_annual")
         val queuedResult = session.dispatchTapAction(
             buildJsonObject { put("type", "purchase"); put("package", "annual") },
             sourceNodeId = "buy",
         )
         assertEquals(ScreenActionDeliveryStatus.QUEUED, queuedResult.status)
 
-        purchaseOutcome = ScreenPurchaseOutcome.Pending
+        purchaseOutcome = ScreenPurchaseOutcome.Pending("annual", "pro_annual")
         val pendingResult = session.dispatchTapAction(
             buildJsonObject { put("type", "purchase"); put("package", "annual") },
             sourceNodeId = "buy",
@@ -994,7 +1035,7 @@ class AppActorUiActionsAndCheckoutTest {
                 screenContext: AppActorScreensScreenContext?,
             ): ScreenPurchaseOutcome {
                 purchasedProducts.add(resolved.offeringKey to resolved.lookupKey)
-                return ScreenPurchaseOutcome.Success(setOf("pro"), resolved.offeringKey ?: "current")
+                return ScreenPurchaseOutcome.Success(resolved.lookupKey, resolved.offeringKey ?: "current", activeEntitlementKeys = setOf("pro"))
             }
 
             override suspend fun restore(): ScreenRestoreOutcome = ScreenRestoreOutcome.Success()
@@ -1113,7 +1154,7 @@ class AppActorUiActionsAndCheckoutTest {
                 screenContext: AppActorScreensScreenContext?,
             ): ScreenPurchaseOutcome {
                 bought.add(resolved.lookupKey)
-                return ScreenPurchaseOutcome.Success()
+                return ScreenPurchaseOutcome.Success(resolved.lookupKey, resolved.productId)
             }
 
             override suspend fun restore(): ScreenRestoreOutcome = ScreenRestoreOutcome.Success()
@@ -1335,7 +1376,7 @@ class AppActorUiActionsAndCheckoutTest {
                 screenContext: AppActorScreensScreenContext?,
             ): ScreenPurchaseOutcome {
                 capturedActivity = activity
-                return ScreenPurchaseOutcome.Success(setOf("pro"), "pro_annual")
+                return ScreenPurchaseOutcome.Success("annual", "pro_annual", "GPA.1", setOf("pro"))
             }
 
             override suspend fun restore(): ScreenRestoreOutcome = ScreenRestoreOutcome.Success()
@@ -1404,7 +1445,7 @@ class AppActorUiActionsAndCheckoutTest {
                 resolved: ResolvedCheckoutPackage,
                 expectedPricingPhases: List<AppActorPricingPhase>,
                 screenContext: AppActorScreensScreenContext?,
-            ): ScreenPurchaseOutcome = ScreenPurchaseOutcome.Cancelled
+            ): ScreenPurchaseOutcome = ScreenPurchaseOutcome.Cancelled(resolved.lookupKey, resolved.productId)
 
             override suspend fun restore(): ScreenRestoreOutcome = ScreenRestoreOutcome.Success()
         }
@@ -1558,9 +1599,9 @@ class AppActorUiActionsAndCheckoutTest {
         assertTrue(session.isStoreBusy)
 
         // Complete purchase after rotation completes.
-        releasePurchase.complete(ScreenPurchaseOutcome.Success(setOf("pro"), "pro_annual"))
+        releasePurchase.complete(ScreenPurchaseOutcome.Success("annual", "pro_annual", "GPA.1", setOf("pro")))
         runCurrent()
-        assertEquals(ScreenPurchaseOutcome.Success(setOf("pro"), "pro_annual"), session.lastPurchaseOutcome)
+        assertEquals(ScreenPurchaseOutcome.Success("annual", "pro_annual", "GPA.1", setOf("pro")), session.lastPurchaseOutcome)
         assertFalse(session.isStoreBusy)
 
         // Terminal dismiss() cancels a newly started checkout coroutine.
@@ -1699,7 +1740,7 @@ class AppActorUiActionsAndCheckoutTest {
                 screenContext: AppActorScreensScreenContext?,
             ): ScreenPurchaseOutcome {
                 capturedContexts.add(screenContext)
-                return ScreenPurchaseOutcome.Success(setOf("pro"), "pro_annual")
+                return ScreenPurchaseOutcome.Success("annual", "pro_annual", "GPA.1", setOf("pro"))
             }
 
             override suspend fun restore(): ScreenRestoreOutcome {
@@ -2180,7 +2221,7 @@ class AppActorUiActionsAndCheckoutTest {
                 screenContext: AppActorScreensScreenContext?,
             ): ScreenPurchaseOutcome {
                 purchaseCalls += 1
-                return ScreenPurchaseOutcome.Success(setOf("pro"), "pro_annual")
+                return ScreenPurchaseOutcome.Success("annual", "pro_annual", "GPA.1", setOf("pro"))
             }
 
             override suspend fun restore(): ScreenRestoreOutcome = ScreenRestoreOutcome.Success()
@@ -2288,7 +2329,7 @@ class AppActorUiActionsAndCheckoutTest {
                 screenContext: AppActorScreensScreenContext?,
             ): ScreenPurchaseOutcome {
                 bought.add(resolved.lookupKey)
-                return ScreenPurchaseOutcome.Success(setOf("pro"), resolved.lookupKey)
+                return ScreenPurchaseOutcome.Success(resolved.lookupKey, resolved.productId, activeEntitlementKeys = setOf("pro"))
             }
 
             override suspend fun restore(): ScreenRestoreOutcome = ScreenRestoreOutcome.Success()
@@ -2550,7 +2591,7 @@ class AppActorUiActionsAndCheckoutTest {
         assertEquals("tab_a", session.activeTab("plans"))
         assertEquals("annual", session.selectedPackageKey)
 
-        releasePurchase.complete(ScreenPurchaseOutcome.Success(setOf("pro"), "pro_annual"))
+        releasePurchase.complete(ScreenPurchaseOutcome.Success("annual", "pro_annual", "GPA.1", setOf("pro")))
         job.await()
         assertFalse(session.isStoreBusy)
 
@@ -2688,7 +2729,7 @@ class AppActorUiActionsAndCheckoutTest {
                 resolved: ResolvedCheckoutPackage,
                 expectedPricingPhases: List<AppActorPricingPhase>,
                 screenContext: AppActorScreensScreenContext?,
-            ): ScreenPurchaseOutcome = ScreenPurchaseOutcome.Cancelled
+            ): ScreenPurchaseOutcome = ScreenPurchaseOutcome.Cancelled(resolved.lookupKey, resolved.productId)
 
             override suspend fun restore(): ScreenRestoreOutcome = ScreenRestoreOutcome.Success(emptySet())
         }
@@ -2748,7 +2789,7 @@ class AppActorUiActionsAndCheckoutTest {
                 screenContext: AppActorScreensScreenContext?,
             ): ScreenPurchaseOutcome {
                 purchaseCalls += 1
-                return ScreenPurchaseOutcome.Cancelled
+                return ScreenPurchaseOutcome.Cancelled(resolved.lookupKey, resolved.productId)
             }
 
             override suspend fun restore(): ScreenRestoreOutcome = ScreenRestoreOutcome.Success(emptySet())
@@ -3006,7 +3047,7 @@ class AppActorUiActionsAndCheckoutTest {
                     resolved: ResolvedCheckoutPackage,
                     expectedPricingPhases: List<AppActorPricingPhase>,
                     screenContext: AppActorScreensScreenContext?,
-                ): ScreenPurchaseOutcome = ScreenPurchaseOutcome.Cancelled
+                ): ScreenPurchaseOutcome = ScreenPurchaseOutcome.Cancelled(resolved.lookupKey, resolved.productId)
 
                 override suspend fun restore(): ScreenRestoreOutcome = ScreenRestoreOutcome.Success(emptySet())
             },
@@ -3047,7 +3088,7 @@ class AppActorUiActionsAndCheckoutTest {
                     screenContext: AppActorScreensScreenContext?,
                 ): ScreenPurchaseOutcome {
                     purchaseCalls += 1
-                    return ScreenPurchaseOutcome.Cancelled
+                    return ScreenPurchaseOutcome.Cancelled(resolved.lookupKey, resolved.productId)
                 }
 
                 override suspend fun restore(): ScreenRestoreOutcome = ScreenRestoreOutcome.Success(emptySet())
@@ -3087,7 +3128,7 @@ class AppActorUiActionsAndCheckoutTest {
                     resolved: ResolvedCheckoutPackage,
                     expectedPricingPhases: List<AppActorPricingPhase>,
                     screenContext: AppActorScreensScreenContext?,
-                ): ScreenPurchaseOutcome = ScreenPurchaseOutcome.Cancelled
+                ): ScreenPurchaseOutcome = ScreenPurchaseOutcome.Cancelled(resolved.lookupKey, resolved.productId)
 
                 override suspend fun restore(): ScreenRestoreOutcome = ScreenRestoreOutcome.Success(emptySet())
             },
@@ -3171,7 +3212,7 @@ class AppActorUiActionsAndCheckoutTest {
                     resolved: ResolvedCheckoutPackage,
                     expectedPricingPhases: List<AppActorPricingPhase>,
                     screenContext: AppActorScreensScreenContext?,
-                ): ScreenPurchaseOutcome = ScreenPurchaseOutcome.Cancelled
+                ): ScreenPurchaseOutcome = ScreenPurchaseOutcome.Cancelled(resolved.lookupKey, resolved.productId)
 
                 override suspend fun restore(): ScreenRestoreOutcome = ScreenRestoreOutcome.Success(emptySet())
             },
@@ -3336,12 +3377,14 @@ class AppActorUiActionsAndCheckoutTest {
     }
 
     @Test
-    fun `AppActorError toWireCode returns deterministic non-minified wire codes`() {
-        assertEquals("PurchaseAlreadyInProgress", AppActorError.PurchaseAlreadyInProgress.toWireCode())
-        assertEquals("InvalidOffer", AppActorError.InvalidOffer("bad").toWireCode())
-        assertEquals("SignatureTimestampOutOfRange", AppActorError.SignatureTimestampOutOfRange("skew").toWireCode())
-        assertEquals("Server", AppActorError.Server("err", statusCode = 500).toWireCode())
-        assertEquals("Network", AppActorError.Network("offline").toWireCode())
+    fun `AppActorError toWireCode uses canonical bridge codes`() {
+        assertEquals("PURCHASE_FAILED", AppActorError.PurchaseFailed("declined").toWireCode())
+        assertEquals("VALIDATION", AppActorError.InvalidConfiguration("invalid").toWireCode())
+        assertEquals("PURCHASE_ALREADY_IN_PROGRESS", AppActorError.PurchaseAlreadyInProgress.toWireCode())
+        assertEquals("INVALID_OFFER", AppActorError.InvalidOffer("bad").toWireCode())
+        assertEquals("SIGNATURE_VERIFICATION_FAILED", AppActorError.SignatureTimestampOutOfRange("skew").toWireCode())
+        assertEquals("SERVER", AppActorError.Server("err", statusCode = 500).toWireCode())
+        assertEquals("NETWORK", AppActorError.Network("offline").toWireCode())
     }
 
     private fun measureAndLayout(controller: org.robolectric.android.controller.ActivityController<ComponentActivity>) {
