@@ -419,7 +419,7 @@ class ScreenRepositoryAndOfflineTest {
     fun `QR preview resolves into isolated preview namespace without mutating production`() = runBlocking {
         val packJson = """{"preview":true}""".toByteArray(Charsets.UTF_8)
         val (artifact, gz) = ScreenTestFixtures.buildArtifact("ar", packJson)
-        val nowSec = System.currentTimeMillis() / 1000L
+        val nowSec = java.time.Instant.parse("2026-12-31T23:55:00Z").epochSecond
         val previewJson = """{"data":{"schemaVersion":1,"preview":true,"telemetryDisabled":true,"experimentAssignmentDisabled":true,"appId":"${ScreenTestFixtures.APP_ID}","environment":"sandbox","screenKey":"draft_screen","language":"ar","expiresAt":"2027-01-01T00:00:00.000Z","packBaseUrl":"${baseUrl()}","entry":${ScreenTestFixtures.entryJson(artifact)}},"requestId":"prev_1"}"""
 
         server.dispatcher = object : Dispatcher() {
@@ -463,7 +463,7 @@ class ScreenRepositoryAndOfflineTest {
     fun `QR preview allows null or blank appId and rejects mismatch when explicit appId is configured`() = runBlocking {
         val packJson = """{"preview":true}""".toByteArray(Charsets.UTF_8)
         val (artifact, gz) = ScreenTestFixtures.buildArtifact("en", packJson)
-        val nowSec = System.currentTimeMillis() / 1000L
+        val nowSec = java.time.Instant.parse("2026-12-31T23:55:00Z").epochSecond
         val previewJson = """{"data":{"schemaVersion":1,"preview":true,"telemetryDisabled":true,"experimentAssignmentDisabled":true,"appId":"${ScreenTestFixtures.APP_ID}","environment":"sandbox","screenKey":"draft_screen","language":"en","expiresAt":"2027-01-01T00:00:00.000Z","packBaseUrl":"${baseUrl()}","entry":${ScreenTestFixtures.entryJson(artifact)}},"requestId":"prev_2"}"""
 
         server.dispatcher = object : Dispatcher() {
