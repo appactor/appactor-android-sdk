@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.20
+
+- Avoid resending an unchanged device profile after first launch when custom attributes are still pending. Custom attributes keep their own retries.
+
 ## 0.1.19
 
 - Send the device profile and fetch customer info in one signed request on eligible anonymous first launches. Concurrent customer reads share the startup request.
