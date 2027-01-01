@@ -116,6 +116,7 @@ class AppActorAttributesManagerTests {
         launch.queued = true
         manager.acknowledgeLaunch(launch)
         assertEquals(custom, store.load(user)?.attributes)
+        assertEquals(launch.fingerprint, store.loadProfileContextFingerprint(user))
         manager.flushAfterBootstrap()
         assertEquals(launch.fingerprint, store.loadProfileContextFingerprint(user))
         manager.collectAutomaticProfileContext(user)
