@@ -23,6 +23,7 @@ import kotlinx.serialization.json.longOrNull
 internal data class AppActorIdentifyRequestDTO(
     val appUserId: String? = null,
     val platform: String = "android",
+    val profile: Map<String, kotlinx.serialization.json.JsonElement>? = null,
     val appVersion: String? = null,
     val sdkVersion: String? = null,
     val deviceLocale: String? = null,

@@ -2,6 +2,7 @@ package com.appactor.android.managers
 
 import android.os.Build
 import com.appactor.android.backend.client.AppActorBackendClient
+import com.appactor.android.backend.client.AppActorBackendException
 import com.appactor.android.backend.client.AppActorBackendHttpResponse
 import com.appactor.android.backend.client.AppActorBackendJson
 import com.appactor.android.backend.dto.AppActorCustomerEnvelopeDTO
@@ -147,6 +148,7 @@ internal class AppActorCustomerManager(
     suspend fun getCustomerInfo(
         appUserId: String,
         forceRefresh: Boolean = false,
+        launch: LaunchProfile? = null,
     ): AppActorCustomerInfo {
         // No cache guard — always goes to network (ETag/304 handles bandwidth).
         // forceRefresh only controls: skip ETag (guarantee fresh 200) + skip in-flight dedup.
@@ -178,7 +180,7 @@ internal class AppActorCustomerManager(
                             if (inFlight[appUserId] === task) inFlight.remove(appUserId)
                         }
                     },
-                    block = { fetchCustomerInfo(appUserId, forceRefresh = false, generation) },
+                    block = { fetchCustomerInfo(appUserId, forceRefresh = false, generation, launch) },
                 )
                 task.invokeOnCompletion { if (task.isCancelled) job.cancel() }
             }
@@ -186,20 +188,43 @@ internal class AppActorCustomerManager(
         return task.await()
     }
 
+    private suspend fun identifyLaunch(launch: LaunchProfile): AppActorBackendHttpResponse<AppActorCustomerEnvelopeDTO>? {
+        val response = try {
+            backendClient.identify(AppActorIdentifyRequestDTO(appUserId = launch.user, profile = launch.fields))
+        } catch (error: AppActorBackendException) {
+            // A separately verified GET is safe for legacy deployments and untrusted responses.
+            if (error is AppActorBackendException.Decoding || error is AppActorBackendException.Signature ||
+                (error is AppActorBackendException.Http && error.statusCode in setOf(400, 404, 405, 422))
+            ) return null
+            throw error
+        }
+        return response.takeIf {
+            it.statusCode == 200 && it.signatureVerified && it.body?.appUserId == launch.user
+        }
+    }
+
     private suspend fun fetchCustomerInfo(
         appUserId: String,
         forceRefresh: Boolean,
         generation: Long?,
+        launch: LaunchProfile? = null,
     ): AppActorCustomerInfo {
         fun checkGeneration() {
             if (clearGeneration[appUserId] != generation) throw CancellationException("Customer cache cleared")
         }
         return try {
             val eTag = cacheStore.eTag(appUserId, forceRefresh)
-            val response = backendClient.getCustomer(appUserId, eTag)
+            val first = launch?.takeIf {
+                it.user == appUserId && eTag == null && !forceRefresh && identityStore.currentAppUserId == appUserId
+            }?.let { identifyLaunch(it) }
+            val response = first ?: backendClient.getCustomer(appUserId, eTag)
             synchronized(cacheLock) {
                 checkGeneration()
-                if (!response.isNotModified) return processFreshResponse(appUserId, response)
+                if (!response.isNotModified) {
+                    val info = processFreshResponse(appUserId, response)
+                    if (first?.body?.profileQueued == true) launch?.queued = true
+                    return info
+                }
                 // A 304 only validates the representation sent with this request.
                 val current = cacheStore.load(appUserId)
                 val cached = if (eTag != null && current?.eTag == eTag) {

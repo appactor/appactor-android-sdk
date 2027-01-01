@@ -344,7 +344,16 @@ internal class AppActorStartupCoordinator(
             if (snapshot.runtime.sessionId != runtimeState.sessionId) {
                 return@timedPhase
             }
-            snapshot.runtime.attributesManager.prepareForReceipt(snapshot.appUserId)
+            if (runtimeState.backendClient.supportsLaunchIdentify &&
+                runtimeState.configuration.appUserId == null &&
+                runtimeState.integrationContextManager.freshlyMintedAnonymousAppUserId == snapshot.appUserId &&
+                runtimeState.receiptQueueStore.pendingCount() == 0 &&
+                runtimeState.receiptQueueStore.deadLetteredCount() == 0
+            ) {
+                runtimeState.attributesManager.stageLaunch(snapshot.appUserId, snapshot.epoch)
+            } else {
+                runtimeState.attributesManager.prepareForReceipt(snapshot.appUserId)
+            }
         }
     }
 

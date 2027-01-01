@@ -25,6 +25,7 @@ internal data class AppActorCustomerEnvelopeDTO(
     val customer: AppActorCustomerDTO,
     val snapshotDate: String? = null,
     val recommendedRefreshSeconds: Long? = null,
+    val profileQueued: Boolean? = null,
 ) : AppActorRequestIdCarrier
 
 internal object AppActorCustomerEnvelopeDTOSerializer : KSerializer<AppActorCustomerEnvelopeDTO> {
@@ -45,6 +46,11 @@ internal object AppActorCustomerEnvelopeDTOSerializer : KSerializer<AppActorCust
         val customer = jsonDecoder.json.decodeFromJsonElement(AppActorCustomerDTO.serializer(), customerElement)
 
         return AppActorCustomerEnvelopeDTO(
+            profileQueued = when (objectValue["profileQueued"]) {
+                kotlinx.serialization.json.JsonPrimitive(true) -> true
+                kotlinx.serialization.json.JsonPrimitive(false) -> false
+                else -> null
+            },
             recommendedRefreshSeconds = objectValue["recommendedRefreshSeconds"]?.jsonPrimitive?.longOrNull,
             snapshotDate = objectValue["snapshotDate"]?.jsonPrimitive?.contentOrNull,
             requestDate = requestDate,
@@ -62,6 +68,7 @@ internal object AppActorCustomerEnvelopeDTOSerializer : KSerializer<AppActorCust
         val jsonEncoder = encoder as? JsonEncoder
             ?: throw SerializationException("AppActorCustomerEnvelopeDTO only supports JSON encoding.")
         val content = buildMap<String, kotlinx.serialization.json.JsonElement> {
+            value.profileQueued?.let { put("profileQueued", kotlinx.serialization.json.JsonPrimitive(it)) }
             value.recommendedRefreshSeconds?.let { put("recommendedRefreshSeconds", jsonEncoder.json.encodeToJsonElement(it)) }
             value.snapshotDate?.let { put("snapshotDate", jsonEncoder.json.encodeToJsonElement(it)) }
             value.requestDate?.let { put("requestDate", jsonEncoder.json.encodeToJsonElement(it)) }

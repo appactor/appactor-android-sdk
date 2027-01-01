@@ -63,6 +63,7 @@ internal suspend fun AppActor.tryReuseFreshBootstrapCustomerRefresh(
     if (identityEpoch != startEpoch) return@withLock null
     val currentUser = latestRuntime.identityStore.currentAppUserId ?: return@withLock null
     if (initialUserId != null && currentUser != initialUserId) return@withLock null
+    latestRuntime.attributesManager.failedLaunchFor(currentUser, startEpoch)?.let { throw it }
     val refresh = latestRuntime.lastBootstrapCustomerRefresh ?: return@withLock null
     if (refresh.appUserId != currentUser ||
         refresh.identityEpoch != startEpoch ||
@@ -107,11 +108,13 @@ internal suspend fun AppActor.fetchAndReconcileCustomerInfoInternal(
     snapshot: AppActorOperationSnapshot,
     forceRefresh: Boolean = false,
     allowOfflineFallbackOnTransientError: Boolean = false,
+    launch: com.appactor.android.managers.LaunchProfile? = null,
 ): Pair<AppActorCustomerInfo, AppActorDiagnosticsDataSource?> {
     val (info, source) = try {
         snapshot.runtime.customerManager.getCustomerInfo(
             appUserId = snapshot.appUserId,
             forceRefresh = forceRefresh,
+            launch = launch,
         ) to snapshot.runtime.customerManager.lastLoadSource()
     } catch (throwable: Throwable) {
         throwIfCancellation(throwable)

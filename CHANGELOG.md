@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.19
+
+- Send the device profile and fetch customer info in one signed request on eligible anonymous first launches. Concurrent customer reads share the startup request.
+- Keep unconfirmed profile changes queued for retry and reuse the latest device information before the first receipt.
+
 ## 0.1.18
 
 - Cross-fade replaced and reset screens over 500 ms. Push and back slide in the appropriate direction for the layout.

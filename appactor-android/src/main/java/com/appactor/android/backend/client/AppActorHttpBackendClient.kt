@@ -76,6 +76,10 @@ internal class AppActorHttpBackendClient(
         const val remoteConfigRequiresUserContextHeader: String = "X-AppActor-Remote-Config-Requires-User-Context"
     }
 
+    internal val supportsLaunchIdentify: Boolean
+        get() = configuration.options.requireResponseSignatures && configuration.options.verifyResponseSignatures &&
+            identityTokenProviderRef.get() == null
+
     override suspend fun identify(request: AppActorIdentifyRequestDTO): AppActorBackendHttpResponse<AppActorCustomerEnvelopeDTO> {
         val httpRequest = buildJsonRequest(
             url = buildAppActorUrl(configuration.baseUrl, "v1", "payment", "identify"),

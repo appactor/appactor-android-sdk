@@ -46,6 +46,102 @@ import org.robolectric.RobolectricTestRunner
 class AppActorAttributesManagerTests {
 
     @Test
+    fun `receipt before identify acknowledgement owns delivery and is not replayed`() = runBlocking {
+        val backend = FakeAttributesBackendClient()
+        val store = InMemoryAttributeQueueStore()
+        val manager = manager(backend, store)
+        manager.stageLaunch("user_a", 1)
+        val launch = requireNotNull(manager.launchFor("user_a", 1))
+        manager.prepareForReceipt("user_a")
+        launch.queued = true
+        manager.acknowledgeLaunch(launch)
+        manager.flushAfterBootstrap()
+        manager.prepareForReceipt("user_a")
+        assertEquals(launch.fields, backend.patchRequests.single().second.attributes)
+    }
+
+    @Test
+    fun `request timeout does not trigger an immediate second write`() = runBlocking {
+        val backend = FakeAttributesBackendClient()
+        val store = InMemoryAttributeQueueStore()
+        val manager = manager(backend, store)
+        manager.stageLaunch("user_a", 1)
+        val launch = requireNotNull(manager.launchFor("user_a", 1))
+        manager.recordLaunchFailure(launch, com.appactor.android.models.AppActorError.Unknown(
+            "timeout", AppActorBackendException.Http(408),
+        ))
+        manager.flushAfterBootstrap()
+        assertTrue(backend.patchRequests.isEmpty())
+        assertNotNull(store.load("user_a"))
+        assertNull(manager.failedLaunchFor("user_a", 2))
+    }
+
+    @Test
+    fun `confirmed first launch removes only sent fields and uses current values once before receipt`() = runBlocking {
+        val backend = FakeAttributesBackendClient()
+        val store = InMemoryAttributeQueueStore()
+        val manager = manager(backend, store)
+        val user = "user_a"
+        manager.stageLaunch(user, 7)
+        assertNull(manager.launchFor(user, 8))
+        val launch = requireNotNull(manager.launchFor(user, 7))
+        assertTrue(launch.fields.containsKey(AppActorAttributeReservedKeys.osApiLevel))
+        assertTrue(backend.patchRequests.isEmpty())
+        val edits = mapOf(AppActorAttributeReservedKeys.localeCountry to JsonPrimitive("DE"), "tier" to JsonPrimitive("gold"))
+        store.save(user, AppActorQueuedAttributeMutation(launch.fields + edits))
+        store.saveKnownAttributes(user, launch.fields + edits)
+        launch.queued = true
+        manager.acknowledgeLaunch(launch)
+        assertEquals(edits, store.load(user)?.attributes)
+        assertNull(store.loadProfileContextFingerprint(user))
+        manager.flushAfterBootstrap()
+        manager.prepareForReceipt(user)
+        assertEquals(2, backend.patchRequests.size)
+        val replay = backend.patchRequests.last().second.attributes
+        assertEquals(JsonPrimitive("DE"), replay[AppActorAttributeReservedKeys.localeCountry])
+        assertNull(replay["tier"])
+    }
+
+    @Test
+    fun `accepted profile skips startup patch and only replays on first receipt`() = runBlocking {
+        val backend = FakeAttributesBackendClient()
+        val store = InMemoryAttributeQueueStore()
+        val manager = manager(backend, store)
+        manager.stageLaunch("user_a", 1)
+        val launch = requireNotNull(manager.launchFor("user_a", 1))
+        launch.queued = true
+        manager.acknowledgeLaunch(launch)
+        manager.flushAfterBootstrap()
+        assertNull(store.load("user_a"))
+        assertEquals(launch.fingerprint, store.loadProfileContextFingerprint("user_a"))
+        assertTrue(backend.patchRequests.isEmpty())
+        manager.prepareForReceipt("user_a")
+        manager.prepareForReceipt("user_a")
+        assertEquals(launch.fields, backend.patchRequests.single().second.attributes)
+    }
+
+    @Test
+    fun `missing acknowledgement falls back while overload defers until later flush`() = runBlocking {
+        for (busy in listOf(true, false)) {
+            val backend = FakeAttributesBackendClient()
+            val store = InMemoryAttributeQueueStore()
+            val manager = manager(backend, store)
+            manager.stageLaunch("user_a", 1)
+            val launch = requireNotNull(manager.launchFor("user_a", 1))
+            if (busy) manager.recordLaunchFailure(launch, com.appactor.android.models.AppActorError.Network("offline"))
+            manager.flushAfterBootstrap()
+            if (busy) {
+                assertTrue(backend.patchRequests.isEmpty())
+                assertNotNull(store.load("user_a"))
+                manager.flushPendingForAllUsers()
+            } else {
+                assertEquals(launch.fingerprint, store.loadProfileContextFingerprint("user_a"))
+            }
+            assertEquals(launch.fields, backend.patchRequests.single().second.attributes)
+        }
+    }
+
+    @Test
     fun `queued attribute writes coalesce before a later successful flush`() = runBlocking {
         val backend = FakeAttributesBackendClient(failMutations = true)
         val store = InMemoryAttributeQueueStore()
@@ -541,6 +637,7 @@ class AppActorAttributesManagerTests {
     ): AppActorAttributesManager {
         val identityStore = mockk<AppActorIdentityStore>(relaxed = true)
         every { identityStore.installId } returns "appactor-install-test"
+        every { identityStore.currentAppUserId } returns "user_a"
         return AppActorAttributesManager(
             backendClient = backend,
             queueStore = store,

@@ -31,6 +31,16 @@ import java.util.TimeZone
 
 internal const val RECEIPT_FLUSH_TIMEOUT_MS = 2_500L
 
+internal class LaunchProfile(
+    val user: String,
+    val epoch: Long,
+    val fields: Map<String, JsonElement>,
+    val fingerprint: String,
+) {
+    @Volatile var queued = false
+    @Volatile var receiptStarted = false
+}
+
 internal class AppActorAttributesManager(
     private val backendClient: AppActorBackendClient,
     private val queueStore: AppActorAttributeQueueStore,
@@ -42,6 +52,80 @@ internal class AppActorAttributesManager(
     private val countryProvider: () -> String?,
 ) {
     private val queueMutex = Mutex()
+    private var receiptFields: Pair<String, Set<String>>? = null
+    @Volatile private var stagedLaunch: LaunchProfile? = null
+    @Volatile private var launchFailure: Triple<String, Long, AppActorError>? = null
+
+    suspend fun stageLaunch(appUserId: String, epoch: Long) {
+        val fields = normalizeAttributes(buildAutomaticProfileContextAttributes(), allowReservedKeys = true)
+            .mapNotNull { (key, value) -> value?.let { key to it } }.toMap()
+        if (fields.isEmpty() || identityStore.currentAppUserId != appUserId) return
+        // Persist before sending. Unconfirmed delivery always leaves a normal PATCH available.
+        enqueueNormalizedAttributes(appUserId, fields)
+        stagedLaunch = LaunchProfile(appUserId, epoch, fields, profileContextFingerprint(fields))
+    }
+
+    fun launchFor(user: String, epoch: Long): LaunchProfile? =
+        stagedLaunch?.takeIf { !it.receiptStarted && it.user == user && it.epoch == epoch && identityStore.currentAppUserId == user }
+
+    fun failedLaunchFor(user: String?, epoch: Long): AppActorError? =
+        launchFailure?.takeIf { it.first == user && it.second == epoch }?.third
+
+    fun recordLaunchFailure(launch: LaunchProfile, error: AppActorError) {
+        launchFailure = Triple(launch.user, launch.epoch, error)
+    }
+
+    suspend fun acknowledgeLaunch(launch: LaunchProfile) {
+        if (!launch.queued) return
+        withOpenQueue {
+            val user = launch.user
+            if (stagedLaunch !== launch || identityStore.currentAppUserId != user) return@withOpenQueue
+            // A racing receipt already owns delivery. Do not clear its PATCH or replay it twice.
+            if (launch.receiptStarted) {
+                rememberLaunchIfDelivered(launch)
+                return@withOpenQueue
+            }
+            val remaining = queueStore.load(user)?.removeFlushed(AppActorQueuedAttributeMutation(launch.fields))
+            queueStore.save(user, remaining)
+            receiptFields = user to launch.fields.keys
+            rememberLaunchIfDelivered(launch)
+        }
+    }
+
+    private fun rememberLaunchIfDelivered(launch: LaunchProfile) {
+        if (identityStore.currentAppUserId != launch.user || queueStore.load(launch.user)?.isEmpty() == false) return
+        val current = queueStore.loadKnownAttributes(launch.user)
+        if (launch.fields.all { (k, v) -> current[k] == v }) {
+            queueStore.saveProfileContextFingerprint(launch.user, launch.fingerprint)
+        }
+    }
+
+    suspend fun flushAfterBootstrap() {
+        val launch = stagedLaunch
+        stagedLaunch = null
+        val deferred = launchFailure?.takeIf {
+            it.third.isTransient || (it.third.cause as? AppActorBackendException.Http)?.statusCode == 408
+        }?.first
+        flushPendingForAllUsers(excluding = deferred)
+        if (launch != null && launch.user != deferred && (!launch.queued || launch.receiptStarted)) {
+            withOpenQueue { rememberLaunchIfDelivered(launch) }
+        }
+    }
+
+    private suspend fun requeueBeforeFirstReceipt(user: String): Boolean = withOpenQueue {
+        if (identityStore.currentAppUserId != user) return@withOpenQueue false
+        val staged = stagedLaunch?.takeIf { it.user == user && !it.receiptStarted }
+        val keys = receiptFields?.takeIf { it.first == user }?.second ?: staged?.fields?.keys
+            ?: return@withOpenQueue false
+        val pending = queueStore.load(user) ?: AppActorQueuedAttributeMutation()
+        val known = queueStore.loadKnownAttributes(user).filterKeys { it in keys && it !in pending.unsetAttributes }
+        // Preserve pending changes and never evict custom edits to make room for a replay.
+        queueStore.save(user, pending.copy(attributes = known + pending.attributes).takeBounded())
+        staged?.receiptStarted = true
+        receiptFields = null
+        true
+    } ?: false
+
     // One flush per user at a time: concurrent flushes of a queue would send it twice, and a
     // DELETE could overtake the PATCH that creates the user on the server and find no user.
     private val flushMutexes = mutableMapOf<String, Mutex>()
@@ -127,7 +211,9 @@ internal class AppActorAttributesManager(
     ) {
         try {
             withTimeoutOrNull(timeoutMillis) {
-                if (collectProfile && identityStore.currentAppUserId == appUserId) {
+                if (collectProfile && requeueBeforeFirstReceipt(appUserId)) {
+                    flushPending(appUserId)
+                } else if (collectProfile && identityStore.currentAppUserId == appUserId) {
                     collectAutomaticProfileContext(appUserId, flushUnchanged = true)
                 } else {
                     flushPending(appUserId)
@@ -449,10 +535,11 @@ internal class AppActorAttributesManager(
      * one is rethrown once all were tried. An auth failure (401, 403) would fail every user alike,
      * so it is rethrown at once.
      */
-    suspend fun flushPendingForAllUsers() {
+    suspend fun flushPendingForAllUsers(excluding: String? = null) {
         var firstFailure: Throwable? = null
         val userIds = withOpenQueue { queueStore.pendingAppUserIds() } ?: return
         for (id in userIds) {
+            if (id == excluding) continue
             try {
                 flushMutex(id).withLock { flushLocked(id) }
             } catch (throwable: Throwable) {

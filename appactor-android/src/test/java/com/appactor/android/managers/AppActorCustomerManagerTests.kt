@@ -53,6 +53,48 @@ class AppActorCustomerManagerTests {
         get() = ApplicationProvider.getApplicationContext()
 
     @Test
+    fun `verified identify seeds the shared customer cache and confirms only a boolean ack`() = runBlocking {
+        val client = mockk<AppActorBackendClient>()
+        coEvery { client.getOfferings(any()) } returns freshOfferingsResponse(fixtureOfferings())
+        val manager = createCustomerManager(client)
+        val user = "user_android_123"
+        val launch = LaunchProfile(user, 0, mapOf("platform" to kotlinx.serialization.json.JsonPrimitive("android")), "fp")
+        val body = fixtureCustomer("fixtures/backend/customer_android_active.json").copy(appUserId = user, profileQueued = true)
+        val json = AppActorBackendJson.instance
+        val wire = json.encodeToString(AppActorCustomerEnvelopeDTO.serializer(), body)
+        val decoded = json.decodeFromString(AppActorCustomerEnvelopeDTO.serializer(), wire)
+        assertEquals(true, decoded.profileQueued)
+        val invalid = wire.replace("\"profileQueued\":true", "\"profileQueued\":\"true\"")
+        assertEquals(null, json.decodeFromString(AppActorCustomerEnvelopeDTO.serializer(), invalid).profileQueued)
+        coEvery { client.identify(any()) } returns freshCustomerResponse(decoded)
+        assertEquals(user, manager.getCustomerInfo(user, launch = launch).appUserId)
+        assertTrue(launch.queued)
+        coVerify(exactly = 1) { client.identify(match { it.profile == launch.fields && it.appUserId == user }) }
+        coVerify(exactly = 0) { client.getCustomer(any(), any()) }
+        coEvery { client.getCustomer(user, "\"etag_customer\"") } returns freshCustomerResponse(body)
+        manager.getCustomerInfo(user)
+        coVerify(exactly = 1) { client.getCustomer(user, "\"etag_customer\"") }
+    }
+
+    @Test
+    fun `unsigned and wrong user identifies fall back without acknowledging fields`() = runBlocking {
+        val user = "user_android_123"
+        for (signed in listOf(false, true)) {
+            val client = mockk<AppActorBackendClient>()
+            coEvery { client.getOfferings(any()) } returns freshOfferingsResponse(fixtureOfferings())
+            val manager = createCustomerManager(client)
+            val launch = LaunchProfile(user, 0, emptyMap(), "fp")
+            val body = fixtureCustomer("fixtures/backend/customer_android_active.json").copy(appUserId = user)
+            val wrong = body.copy(appUserId = if (signed) "other" else user, profileQueued = true)
+            coEvery { client.identify(any()) } returns freshCustomerResponse(wrong).copy(signatureVerified = signed)
+            coEvery { client.getCustomer(user, null) } returns freshCustomerResponse(body)
+            assertEquals(user, manager.getCustomerInfo(user, launch = launch).appUserId)
+            assertFalse(launch.queued)
+            coVerify(exactly = 1) { client.getCustomer(user, null) }
+        }
+    }
+
+    @Test
     fun `a delayed 304 cannot rotate a newer seed etag`() = runBlocking {
         val client = mockk<AppActorBackendClient>()
         coEvery { client.getOfferings(any()) } returns freshOfferingsResponse(fixtureOfferings())

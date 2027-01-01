@@ -4,6 +4,7 @@ import android.content.Context
 import com.appactor.android.pipeline.AppActorRetryConfiguration
 import com.appactor.android.billing.AppActorStorePurchase
 import com.appactor.android.internal.runtime.canSkipCustomerPoll
+import com.appactor.android.internal.runtime.throwIfCancellation
 import com.appactor.android.internal.runtime.AppActorLifecycleCoordinator
 import com.appactor.android.internal.runtime.AppActorLifecycleCoordinatorHost
 import com.appactor.android.internal.runtime.AppActorOperationSnapshot
@@ -92,11 +93,28 @@ internal fun AppActor.createStartupCoordinator(): AppActorStartupCoordinator =
                 override suspend fun fetchCustomerInfo(
                     snapshot: AppActorOperationSnapshot,
                 ): Pair<AppActorCustomerInfo, AppActorDiagnosticsDataSource?> {
-                    return AppActor.fetchAndReconcileCustomerInfo(
-                        snapshot = snapshot,
-                        forceRefresh = false,
-                        allowOfflineFallbackOnTransientError = false,
-                    )
+                    val runtime = snapshot.runtime
+                    val attributes = runtime.attributesManager
+                    val launch = attributes.launchFor(snapshot.appUserId, snapshot.epoch)?.takeIf {
+                        runtime.backendClient.supportsLaunchIdentify &&
+                            runtime.integrationContextManager.freshlyMintedAnonymousAppUserId == it.user &&
+                            runtime.receiptQueueStore.pendingCount() == 0 &&
+                            runtime.receiptQueueStore.deadLetteredCount() == 0 &&
+                            runtime.purchaseActivityGeneration.get() == 0L
+                    }
+                    val result = try {
+                        AppActor.fetchAndReconcileCustomerInfoInternal(snapshot, launch = launch)
+                    } catch (error: Exception) {
+                        throwIfCancellation(error)
+                        if (launch != null) attributes.recordLaunchFailure(launch, error.toPublicAppActorError())
+                        throw error
+                    }
+                    if (launch != null && AppActor.isIdentitySnapshotCurrent(snapshot)) {
+                        AppActor.flushAttributesBestEffort("after launch identify") {
+                            attributes.acknowledgeLaunch(launch)
+                        }
+                    }
+                    return result
                 }
 
                 override suspend fun persistCustomerInfoIfCurrent(
@@ -444,7 +462,7 @@ private fun AppActor.configureRuntimeLocked(
         flushRuntime.bootstrapCompletionJob?.join()
         // Errors here (such as an invalid API key's 401) must not crash the host app.
         flushAttributesBestEffort("after configure") {
-            flushRuntime.attributesManager.flushPendingForAllUsers()
+            flushRuntime.attributesManager.flushAfterBootstrap()
         }
     }
     return retryConfigGeneration
