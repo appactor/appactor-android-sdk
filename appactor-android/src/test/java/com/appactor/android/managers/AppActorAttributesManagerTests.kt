@@ -103,6 +103,26 @@ class AppActorAttributesManagerTests {
     }
 
     @Test
+    fun `pending custom attribute does not resend a confirmed automatic profile on next launch`() = runBlocking {
+        val backend = FakeAttributesBackendClient()
+        val store = InMemoryAttributeQueueStore()
+        val manager = manager(backend, store)
+        val user = "user_a"
+        manager.stageLaunch(user, 1)
+        val launch = requireNotNull(manager.launchFor(user, 1))
+        val custom = mapOf("tier" to JsonPrimitive("gold"))
+        store.save(user, AppActorQueuedAttributeMutation(launch.fields + custom))
+        store.saveKnownAttributes(user, launch.fields + custom)
+        launch.queued = true
+        manager.acknowledgeLaunch(launch)
+        assertEquals(custom, store.load(user)?.attributes)
+        manager.flushAfterBootstrap()
+        assertEquals(launch.fingerprint, store.loadProfileContextFingerprint(user))
+        manager.collectAutomaticProfileContext(user)
+        assertEquals(custom, backend.patchRequests.single().second.attributes)
+    }
+
+    @Test
     fun `accepted profile skips startup patch and only replays on first receipt`() = runBlocking {
         val backend = FakeAttributesBackendClient()
         val store = InMemoryAttributeQueueStore()

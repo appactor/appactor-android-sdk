@@ -93,7 +93,12 @@ internal class AppActorAttributesManager(
     }
 
     private fun rememberLaunchIfDelivered(launch: LaunchProfile) {
-        if (identityStore.currentAppUserId != launch.user || queueStore.load(launch.user)?.isEmpty() == false) return
+        if (identityStore.currentAppUserId != launch.user) return
+        if (queueStore.loadProfileContextFingerprint(launch.user) == launch.fingerprint) return
+        // Unrelated custom attributes have their own retry path. Only outstanding writes
+        // or removals of launch fields can make this automatic profile unconfirmed.
+        val pending = queueStore.load(launch.user)
+        if (pending != null && launch.fields.keys.any { it in pending.attributes || it in pending.unsetAttributes }) return
         val current = queueStore.loadKnownAttributes(launch.user)
         if (launch.fields.all { (k, v) -> current[k] == v }) {
             queueStore.saveProfileContextFingerprint(launch.user, launch.fingerprint)
@@ -107,7 +112,7 @@ internal class AppActorAttributesManager(
             it.third.isTransient || (it.third.cause as? AppActorBackendException.Http)?.statusCode == 408
         }?.first
         flushPendingForAllUsers(excluding = deferred)
-        if (launch != null && launch.user != deferred && (!launch.queued || launch.receiptStarted)) {
+        if (launch != null && launch.user != deferred) {
             withOpenQueue { rememberLaunchIfDelivered(launch) }
         }
     }
